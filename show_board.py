@@ -25,19 +25,34 @@ for seed in range(3,4):
         print(tile.resource, tile.number, "corners", corners, robber)
 
     print("BUILDINGS")
-    for corner, (color, kind) in board.buildings.items():
-        print(color.value, kind, "on corner", corner)
-
+for corner, (color, kind) in board.buildings.items():
+    print(color.value, kind, "touches")
+    for spot, tile in board.map.land_tiles.items():
+        if corner in tile.nodes.values():
+            if tile.resource is None:
+                print("   ", "DESERT")
+            elif spot == board.robber_coordinate:
+                print("   ", tile.resource, tile.number, "(robber)")
+            else:
+                print("   ", tile.resource, tile.number)
     print("TURN", game.state.current_color().value)
     print("LEGAL MOVES")
-    for move in game.playable_actions:
-        print(move.action_type.value, move.value)
-    state = game.state
-    seat = state.colors.index(state.current_color())
-    print("CARDS IN HAND")
-    for card in ["WOOD", "BRICK", "SHEEP", "WHEAT", "ORE"]:
-        count = state.player_state["P" + str(seat) + "_" + card + "_IN_HAND"]
-        print(card, count)
+number = 1
+for move in game.playable_actions:
+    kind = move.action_type.value
+    if kind == "MARITIME_TRADE":
+        give = []
+        for card in move.value[:4]:
+            if card is not None:
+                give.append(card)
+        print(number, "Trade", len(give), give[0], "for 1", move.value[4])
+    elif kind == "END_TURN":
+        print(number, "End turn")
+    elif kind == "BUY_DEVELOPMENT_CARD":
+        print(number, "Buy a development card")
+    else:
+        print(number, kind, move.value)
+    number = number + 1
 
     print("POINTS")
     for i in range(4):
