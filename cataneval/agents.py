@@ -244,7 +244,12 @@ def _http_post_json(
             err_body = e.read().decode("utf-8", errors="replace")
             retry_after = e.headers.get("Retry-After") if e.headers else None
             last_status = e.code
-            last_err = RuntimeError(f"HTTP {e.code} from {url}: {err_body[:400]}")
+            last_err = RuntimeError(f"HTTP {e.code} from {url}: {err_body[:1500]}")
+            # Never burn extra retries when Google/provider reports a daily quota exhaustion!
+            if e.code == 429 and raise_quota_on_429 and (
+                "per day" in err_body.lower() or "perday" in err_body.lower()
+            ):
+                raise QuotaExhaustedError(str(last_err)) from e
             if e.code in RETRYABLE_HTTP_CODES and attempt + 1 < max_retries:
                 time.sleep(_retry_delay_seconds(attempt, retry_after))
                 continue
