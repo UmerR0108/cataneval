@@ -5,4 +5,7 @@ __pycache__/
 .pytest_cache/
 results/
 data/*.jsonl
-data/exam_smoke.json data/exam_smoke.jsonl
+data/*.log
+data/exam_smoke.*
+data/exam_pilot*
+data/exam_v1.json

@@ -15,7 +15,7 @@ from catanatron.game import Game
 
 from .agents import create_agent
 from .dataset import build_exam, load_exam
-from .evaluate import compare_reports, evaluate_exam
+from .evaluate import compare_reports, evaluate_exam, evaluate_order_bias
 from .render import render_position
 from .replay import check_hash_seed, make_default_players
 
@@ -272,6 +272,44 @@ def compare_cmd(report_a: str, report_b: str, metric: str) -> None:
     b = json.loads(Path(report_b).read_text(encoding="utf-8"))
     res = compare_reports(a, b, metric=metric)
     console.print(json.dumps(res, indent=2))
+
+
+@main.command("check-order-bias")
+@click.option("--exam", "exam_path", required=True, type=click.Path(exists=True))
+@click.option("--baseline", "baseline_path", required=True, type=click.Path(exists=True), help="Saved order_variant=0 results JSON.")
+@click.option("--agent", "agent_spec", required=True)
+@click.option("--limit", default=50, type=int)
+@click.option("--max-tokens", default=2048, type=int)
+@click.option("--effort", default=None, type=str)
+@click.option("--max-budget-usd", default=10.0, type=float)
+@click.option("--cache", "cache_path", default=None, type=click.Path())
+@click.option("--out", "out_path", default=None, type=click.Path())
+def check_order_bias_cmd(
+    exam_path: str,
+    baseline_path: str,
+    agent_spec: str,
+    limit: int,
+    max_tokens: int,
+    effort: Optional[str],
+    max_budget_usd: float,
+    cache_path: Optional[str],
+    out_path: Optional[str],
+) -> None:
+    """Measure move-order sensitivity by re-running an agent on prompt_alt_order."""
+    exam = load_exam(Path(exam_path))
+    baseline = json.loads(Path(baseline_path).read_text(encoding="utf-8"))
+    agent = create_agent(agent_spec, max_tokens=max_tokens, effort=effort)
+    report = evaluate_order_bias(
+        exam=exam,
+        agent=agent,
+        baseline_report=baseline,
+        limit=limit,
+        max_budget_usd=max_budget_usd,
+        cache_path=Path(cache_path) if cache_path else None,
+        out_path=Path(out_path) if out_path else None,
+        progress_cb=lambda msg: console.print(msg),
+    )
+    console.print(json.dumps({k: v for k, v in report.items() if k != "alt_results"}, indent=2))
 
 
 @main.command("validate-policy")

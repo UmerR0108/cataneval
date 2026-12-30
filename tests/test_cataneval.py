@@ -457,5 +457,25 @@ class TestNewModelSetups(unittest.TestCase):
         self.assertAlmostEqual(spearman_rank_corr([1.0, 2.0, 3.0], [30.0, 20.0, 10.0]), -1.0, places=6)
 
 
+
+    def test_order_bias_mapping_roundtrip(self) -> None:
+        from cataneval.evaluate import _alt_to_orig_move_map
+
+        game = Game(make_default_players(), seed=9)
+        while game.state.num_turns < 25 or len(game.playable_actions) < 4:
+            game.play_tick()
+            if game.winning_color() is not None:
+                break
+        snap = GameSnapshot.from_game(game)
+        pos = {
+            "snapshot": snap.to_dict(),
+            "scoring": {"order_variant": 0},
+        }
+        mapping = _alt_to_orig_move_map(pos)
+        n = len(game.playable_actions)
+        self.assertEqual(set(mapping.keys()), set(range(1, n + 1)))
+        self.assertEqual(set(mapping.values()), set(range(1, n + 1)))
+
+
 if __name__ == "__main__":
     unittest.main()

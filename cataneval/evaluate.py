@@ -449,3 +449,153 @@ def evaluate_exam(
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2), encoding="utf-8", newline="\n")
     return report
+
+
+def _alt_to_orig_move_map(position: Dict[str, Any]) -> Dict[int, int]:
+    """Map 1-based move numbers in order_variant=1 back to 1-based move numbers in order_variant=0."""
+    from .replay import GameSnapshot, replay_snapshot, shuffled_actions_for_position
+
+    snap = GameSnapshot.from_dict(position["snapshot"])
+    game = replay_snapshot(snap)
+    acts0 = shuffled_actions_for_position(
+        game.playable_actions,
+        game_seed=snap.seed,
+        action_index=len(snap.action_records),
+        order_variant=int(position["scoring"].get("order_variant", 0)),
+    )
+    acts1 = shuffled_actions_for_position(
+        game.playable_actions,
+        game_seed=snap.seed,
+        action_index=len(snap.action_records),
+        order_variant=1,
+    )
+    idx0_by_act = {act: i + 1 for i, act in enumerate(acts0)}
+    return {i + 1: idx0_by_act[act] for i, act in enumerate(acts1)}
+
+
+def evaluate_order_bias(
+    exam: Dict[str, Any],
+    agent: BaseAgent,
+    baseline_report: Dict[str, Any],
+    limit: int = 50,
+    invalid_policy: str = "random",
+    max_budget_usd: Optional[float] = 10.0,
+    cache_path: Optional[Path] = None,
+    out_path: Optional[Path] = None,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """Evaluate an agent on `prompt_alt_order` (order_variant=1) and compare against order_variant=0."""
+    positions = exam["positions"][:limit]
+    exam_hash = exam.get("metadata", {}).get("exam_hash") or compute_exam_hash(exam)
+    base_by_id = {r["position_id"]: r for r in baseline_report["results"]}
+
+    cached: Dict[str, Dict[str, Any]] = {}
+    if cache_path is not None:
+        cache_path = Path(cache_path)
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cached = _load_raw_cache(cache_path)
+
+    alt_rows: List[Dict[str, Any]] = []
+    diffs: List[float] = []
+    agreements = 0
+    both_valid = 0
+    spent_usd = 0.0
+    pos_frac_0: List[float] = []
+    pos_frac_1: List[float] = []
+
+    for idx, pos in enumerate(positions, start=1):
+        pid = pos["id"]
+        alt_prompt = pos.get("prompt_alt_order")
+        if not alt_prompt:
+            raise ValueError(f"Position {pid} has no prompt_alt_order")
+        alt_pos = dict(pos)
+        alt_pos["prompt"] = alt_prompt
+        num_moves = int(pos["scoring"]["num_moves"])
+        ckey = _make_cache_key(exam_hash + ":alt1", alt_pos, agent)
+
+        if ckey in cached:
+            decision = _decision_from_cache_entry(cached[ckey], num_moves=num_moves)
+        else:
+            if max_budget_usd is not None and spent_usd >= max_budget_usd:
+                break
+            try:
+                decision = agent.decide_position(alt_pos)
+            except QuotaExhaustedError:
+                break
+            except Exception as exc:
+                decision = AgentDecision(
+                    move_number=None,
+                    parse_status="api_error",
+                    error_message=f"{type(exc).__name__}: {exc}",
+                )
+            if cache_path is not None and decision.parse_status != "api_error":
+                with cache_path.open("a", encoding="utf-8", newline="\n") as cf:
+                    cf.write(json.dumps(_decision_to_cache_entry(ckey, pid, decision)) + "\n")
+
+        spent_usd += decision.estimated_cost_usd
+        alt_move_num = decision.move_number
+        mapping = _alt_to_orig_move_map(pos)
+        mapped_move = mapping.get(alt_move_num) if alt_move_num is not None else None
+        mapped_decision = AgentDecision(
+            move_number=mapped_move,
+            parse_status=decision.parse_status,
+            raw_response=decision.raw_response,
+            stop_reason=decision.stop_reason,
+            resolved_model=decision.resolved_model,
+            error_message=decision.error_message,
+            input_tokens=decision.input_tokens,
+            output_tokens=decision.output_tokens,
+            thinking_tokens=decision.thinking_tokens,
+            latency_s=decision.latency_s,
+            estimated_cost_usd=decision.estimated_cost_usd,
+        )
+        row1 = score_decision(pos, mapped_decision, invalid_policy=invalid_policy)
+        row1["alt_order_chosen_number"] = alt_move_num
+        alt_rows.append(row1)
+
+        row0 = base_by_id.get(pid)
+        if row0 is not None:
+            diffs.append(float(row0["gain_over_random"]) - float(row1["gain_over_random"]))
+            if row0["valid"] and row1["valid"]:
+                both_valid += 1
+                if row0["chosen_move_number"] == row1["chosen_move_number"]:
+                    agreements += 1
+                if num_moves > 1:
+                    pos_frac_0.append((row0["chosen_move_number"] - 1) / (num_moves - 1))
+                    pos_frac_1.append((alt_move_num - 1) / (num_moves - 1))
+
+        if progress_cb and (idx % 10 == 0 or idx == len(positions)):
+            agree_pct = (agreements / max(1, both_valid)) * 100.0
+            progress_cb(
+                f"[{idx}/{len(positions)}] order-bias {agent.name}: "
+                f"action_agreement={agree_pct:.1f}% | cost=${spent_usd:.4f}"
+            )
+
+    mean_diff, se_diff = _mean_and_se(diffs)
+    ci_lo, ci_hi = bootstrap_mean_ci(diffs, seed=303)
+    s1 = summarize_results(alt_rows, agent_name=agent.name)
+    matched_0 = [base_by_id[r["position_id"]] for r in alt_rows if r["position_id"] in base_by_id]
+    s0 = summarize_results(matched_0, agent_name=baseline_report["summary"]["agent"])
+
+    report = {
+        "agent": agent.name,
+        "exam_hash": exam_hash,
+        "num_positions": len(alt_rows),
+        "both_valid": both_valid,
+        "exact_action_agreement_rate": round(agreements / max(1, both_valid), 4),
+        "mean_gain_order0": s0["mean_gain_over_random"],
+        "mean_gain_order1": s1["mean_gain_over_random"],
+        "mean_diff_order0_minus_order1": round(mean_diff, 6),
+        "se_diff": round(se_diff, 6),
+        "ci95_diff": [round(ci_lo, 6), round(ci_hi, 6)],
+        "significant_order_bias_at_05": bool(ci_lo > 0.0 or ci_hi < 0.0),
+        "mean_chosen_list_position_order0": round(sum(pos_frac_0) / max(1, len(pos_frac_0)), 4),
+        "mean_chosen_list_position_order1": round(sum(pos_frac_1) / max(1, len(pos_frac_1)), 4),
+        "estimated_cost_usd": round(spent_usd, 4),
+        "alt_results": alt_rows,
+    }
+    if out_path is not None:
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2), encoding="utf-8", newline="\n")
+    return report
