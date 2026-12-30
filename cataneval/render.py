@@ -358,6 +358,11 @@ def _format_public_history_record(
     if kind == ActionType.MARITIME_TRADE:
         give = [c for c in val[:4] if c is not None]
         return f"{who} traded {len(give)} {give[0]} -> 1 {val[4]}"
+    if kind == ActionType.CONFIRM_TRADE:
+        give = [f"{val[i]} {RESOURCES[i]}" for i in range(5) if val[i] > 0]
+        ask = [f"{val[5 + i]} {RESOURCES[i]}" for i in range(5) if val[5 + i] > 0]
+        partner = val[10].value if len(val) > 10 and isinstance(val[10], Color) else str(val[10])
+        return f"{who} traded {', '.join(give)} to {partner} for {', '.join(ask)}"
     if kind == ActionType.END_TURN:
         return f"{who} ended turn"
     return f"{who} {kind.value}"
@@ -369,6 +374,9 @@ def render_position(
     recent_history: int = 10,
     shuffle_moves: bool = True,
     order_variant: int = 0,
+    viewer: Optional[Color] = None,
+    trade_ledger_lines: Optional[Sequence[str]] = None,
+    include_legal_moves: bool = True,
 ) -> Tuple[str, List[Action]]:
     """Render a Catanatron Game into an LLM-ready prompt block plus ordered legal actions.
 
@@ -378,6 +386,7 @@ def render_position(
     state = game.state
     board = state.board
     active = state.current_color()
+    perspective = viewer if viewer is not None else active
     if playable_actions is not None:
         actions = list(playable_actions)
     elif shuffle_moves:
@@ -401,10 +410,11 @@ def render_position(
     bank_str = ", ".join(
         f"{res}:{state.resource_freqdeck[i]}" for i, res in enumerate(RESOURCES)
     )
-    akey = player_key(state, active)
+    akey = player_key(state, perspective)
     rolled_str = "yes" if player_has_rolled(state, active) else "no"
+    active_key_for_turn = player_key(state, active)
     dev_played_str = (
-        "yes" if state.player_state[f"{akey}_HAS_PLAYED_DEVELOPMENT_CARD_IN_TURN"] else "no"
+        "yes" if state.player_state[f"{active_key_for_turn}_HAS_PLAYED_DEVELOPMENT_CARD_IN_TURN"] else "no"
     )
 
     lines: List[str] = []
@@ -428,18 +438,21 @@ def render_position(
     if draft_ctx:
         lines.append(draft_ctx)
 
-    if state.is_discarding:
-        rem = state.discard_counts[state.color_to_index[active]]
-        lines.append(
-            f"Discard Required: choose 1 card to discard now ({rem} total discard(s) remaining this roll)."
-        )
+    if state.is_discarding and perspective == active:
+        rem = state.discard_counts[state.color_to_index[perspective]]
+        if include_legal_moves:
+            lines.append(
+                f"Discard Required: choose 1 card to discard now ({rem} total discard(s) remaining this roll)."
+            )
+        else:
+            lines.append(f"Discard Required: {rem} total card(s) to discard this roll.")
 
     vis_vp = state.player_state[f"{akey}_VICTORY_POINTS"]
     act_vp = state.player_state[f"{akey}_ACTUAL_VICTORY_POINTS"]
     hand_parts = [
         f"{res}:{state.player_state[f'{akey}_{res}_IN_HAND']}" for res in RESOURCES
     ]
-    hand_total = player_num_resource_cards(state, active)
+    hand_total = player_num_resource_cards(state, perspective)
 
     playable_devs = []
     unplayable_devs = []
@@ -449,12 +462,12 @@ def render_position(
             continue
         if dev == "VICTORY_POINT":
             unplayable_devs.append(f"VICTORY_POINT:{count} (counts toward actual VP)")
-        elif player_can_play_dev(state, active, dev):
+        elif perspective == active and player_can_play_dev(state, perspective, dev):
             playable_devs.append(f"{dev}:{count}")
         else:
             unplayable_devs.append(f"{dev}:{count}")
 
-    active_pips, blocked_pips = _player_production_pips(game, active)
+    active_pips, blocked_pips = _player_production_pips(game, perspective)
     prod_parts = []
     for res in RESOURCES:
         p = active_pips[res]
@@ -466,7 +479,7 @@ def render_position(
 
     vp_note = f"{act_vp} actual ({vis_vp} visible)" if act_vp != vis_vp else f"{vis_vp}"
     lines.append("")
-    lines.append(f"=== YOUR STATUS ({active.value}) ===")
+    lines.append(f"=== YOUR STATUS ({perspective.value}) ===")
     lines.append(f"VP: {vp_note} | Hand ({hand_total} cards): {', '.join(hand_parts)}")
     lines.append(
         f"Dev Cards Playable Now: {', '.join(playable_devs) if playable_devs else 'none'} | "
@@ -474,7 +487,7 @@ def render_position(
     )
     lines.append(
         f"Production Pips: {', '.join(prod_parts)} | "
-        f"Ports: {_format_ports_list(board.get_player_port_resources(active))}"
+        f"Ports: {_format_ports_list(board.get_player_port_resources(perspective))}"
     )
     lines.append(
         f"Pieces Left: {state.player_state[f'{akey}_SETTLEMENTS_AVAILABLE']} settlements, "
@@ -499,7 +512,7 @@ def render_position(
             flags.append("LONGEST_ROAD")
         if state.player_state[f"{k}_HAS_ARMY"]:
             flags.append("LARGEST_ARMY")
-        if c == active:
+        if c == perspective:
             flags.append("YOU")
         flag_str = f" [{', '.join(flags)}]" if flags else ""
         n_set = len(state.buildings_by_color[c].get(SETTLEMENT, []))
@@ -563,16 +576,23 @@ def render_position(
             f"roads=[{', '.join(r_items) if r_items else 'none'}]"
         )
 
+    if trade_ledger_lines:
+        lines.append("")
+        lines.append(f"=== TRADE LEDGER (LAST {len(trade_ledger_lines)}) ===")
+        for tline in trade_ledger_lines:
+            lines.append(f"- {tline}")
+
     if recent_history > 0 and state.action_records:
         tail = state.action_records[-recent_history:]
         lines.append("")
         lines.append(f"=== RECENT ACTIONS (LAST {len(tail)}) ===")
         for rec in tail:
-            lines.append(f"- {_format_public_history_record(game, rec, active)}")
+            lines.append(f"- {_format_public_history_record(game, rec, perspective)}")
 
-    lines.append("")
-    lines.append(f"=== LEGAL MOVES ({len(actions)}) ===")
-    for idx, act in enumerate(actions, start=1):
-        lines.append(f"{idx}. {format_action(game, act, node_ports=node_ports)}")
+    if include_legal_moves:
+        lines.append("")
+        lines.append(f"=== LEGAL MOVES ({len(actions)}) ===")
+        for idx, act in enumerate(actions, start=1):
+            lines.append(f"{idx}. {format_action(game, act, node_ports=node_ports)}")
 
     return "\n".join(lines), actions

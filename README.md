@@ -1,4 +1,4 @@
-# CatanEval (v1)
+# CatanEval (v1 & v2.0)
 
 **CatanEval v1** is a 300-position Settlers of Catan decision benchmark for LLMs.
 
@@ -116,6 +116,40 @@ PYTHONHASHSEED=0 .venv/bin/python -m unittest discover -s tests -v
 
 ---
 
-## Roadmap: v2
+## CatanEval v2.0 — Full 4-Player Arena & Domestic Trading
 
-CatanEval v1 tests pure tactical & positional Catan without player-to-player trading. **v2** will unlock player trading inside Catanatron (`OFFER_TRADE` / `ACCEPT_TRADE` / `REJECT_TRADE` / `CONFIRM_TRADE`) and run full 4-player **LLM-vs-LLM tables** with matched seat-rotation blocks and Elo/TrueSkill ratings—covering negotiation, persuasion, and leader-blocking politics with no rollout-bot ceiling.
+While **v1** isolates pure tactical Catan in 300 frozen positions, **v2.0** runs full 4-player games with working **domestic player-to-player trading**, balanced seat rotations, batched discards, and crash-safe mid-game checkpointing.
+
+### Architecture Highlights
+- **External `TradeSession` engine (`cataneval/trading.py`):** Bypasses Catanatron 3.3.0's buggy built-in trade state machine (which prompts offerers in seats 1–3 on their own trade and skips offerer hand checks). Negotiation runs outside Catanatron (`trade_offer` → parallel `trade_response` → `trade_confirm`), then atomically commits accepted swaps via `CONFIRM_TRADE` after strict validation and 19-card resource conservation checks.
+- **House rules & protocol (`cataneval/v2_prompts.py`):**
+  - Domestic trading is allowed on your turn after rolling (not during Road Building); default caps are **2 offers/turn** and **4 cards/side** (configurable via `--max-offers` and `--max-cards`).
+  - Responders who cannot afford `ask` are silently auto-rejected in offer-only v2.0 (leaking nothing in public logs); affordable responders are polled in parallel without seeing each other's answers.
+  - Strict single-JSON-object action protocol (selecting the final top-level JSON object by character position), word-based `accept`/`reject` responses, and batched discards on rolled 7s.
+  - Official turn-owner-only victory rule.
+- **Viewer-scoped rendering & replay (`cataneval/render.py`, `cataneval/replay.py`):** `render_position(..., viewer=color)` prevents offerer hands from leaking to trade responders; `replay_snapshot` supports fixed seating and hand-validated `CONFIRM_TRADE` replay.
+- **Williams-square blocks (`cataneval/arena.py`):** Fixed seating (`RED, BLUE, ORANGE, WHITE`) inverted cleanly from Catanatron's constructor shuffle; 3 complementary 4×4 Williams squares balance seats and internal neighbor transitions in every 4-game block and balance cyclic `WHITE → RED` wraparound across every 3 blocks.
+- **Crash-safe persistence & budget control:**
+  - `manifest.json` (`config_hash` + `prompt_version`) prevents accidentally mixing runs in the same `--out` directory.
+  - `decisions/<game_id>.jsonl` logs every phase (`discard`, `move`, `trade_offer`, per-responder `trade_response`, `trade_confirm`) with `flush + fsync` and automatic torn-tail truncation on load.
+  - `calls.jsonl` records every individual LLM call (including failed retries, `raw_response`, `stop_reason`, `resolved_model`, truncations, and cash cost) as it returns; quota, API, and pre-call worst-case budget stops pause cleanly with zero fallback moves.
+
+### Bot Validation (Gate 1 & Gate 2)
+- **Unit & regression suite:** 40/40 tests passing (`tests/test_cataneval.py` + `tests/test_v2_arena.py`), covering hidden-info invariance on trade responder prompts, 4-seat swap commits, torn-log double-resumes, mid-trade phase interrupts, failed-retry cost/audit accounting, manifest config guards, and fenced-then-raw JSON parsing.
+- **Gate 1 (1,000-game `random_trade` stress test):** 151,710 offers, 41,057 completed trades, **0** card-conservation or negative-hand errors, and 100/100 exact snapshot replays.
+- **Gate 2 (Williams-square bot arena, 6 blocks = 24 games each, `bot_propose_margin=15.0`):**
+  - **Null check (`trade_value_fn` × 4, trading on):** balanced win shares (`29.2%`, `25.0%`, `25.0%`, `20.8%`), mean turns `81.1`, `0` truncated games, `4.8` offers/game per bot (`36%` accept rate, `6.17` completed trades/game).
+  - **Skill check (trading on):** `trade_value_fn` averaged `37.5%` win / `7.23` VP vs. non-trading `value_fn` `25.0%` / `6.17` VP vs. `random` `0.0%` / `2.67` VP.
+
+### Running the v2 Arena
+
+```bash
+# Bot arena (6 Williams blocks = 24 matched games, trading enabled)
+PYTHONHASHSEED=0 .venv/bin/python -m cataneval arena   --seats trade_value_fn,trade_value_fn,value_fn,random   --blocks 6 --start-seed 8100 --trading --out results/v2_bots_trade
+
+# Mixed LLM + 3 trade bots (1 Williams block = 4 games, pre-call budget capped)
+PYTHONHASHSEED=0 .venv/bin/python -m cataneval arena   --seats gemini:gemini-3.8-flash,trade_value_fn,trade_value_fn,trade_value_fn   --blocks 1 --start-seed 9000 --trading --max-tokens 4096 --max-budget-usd 3.00   --out results/v2_pilot_gemini
+```
+
+### Deferred to v2.1+
+Table-talk chat, counter-offers (reserved in the v2 response schema), private scratchpad notes, multi-table Elo/Plackett-Luce ratings (once >4 models rotate through tables), and leader-feeding metrics.

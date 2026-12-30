@@ -12,6 +12,7 @@ from catanatron.game import Game
 from catanatron.models.enums import Action, ActionRecord, ActionType
 from catanatron.models.player import Color
 from catanatron.players import ValueFunctionPlayer
+from catanatron.state_functions import player_resource_freqdeck_contains
 
 COLOR_BY_VALUE: Dict[str, Color] = {c.value: c for c in Color}
 ACTION_TYPE_BY_VALUE: Dict[str, ActionType] = {t.value: t for t in ActionType}
@@ -165,9 +166,14 @@ class GameSnapshot:
     discard_limit: int = 7
     friendly_robber: bool = False
     number_placement: str = "official_spiral"
+    fixed_seating: bool = False
 
     @classmethod
     def from_game(cls, game: Game) -> "GameSnapshot":
+        fixed_colors = (Color.RED, Color.BLUE, Color.ORANGE, Color.WHITE)
+        # Detect if game used v2 fixed seating (doesn't match default State.__init__ shuffle).
+        probe = random.Random(int(game.seed)).sample(list(fixed_colors), 4)
+        is_fixed = (tuple(game.state.colors) == fixed_colors) and (tuple(probe) != fixed_colors)
         return cls(
             seed=int(game.seed),
             action_records=tuple(game.state.action_records),
@@ -175,10 +181,11 @@ class GameSnapshot:
             discard_limit=int(game.state.discard_limit),
             friendly_robber=bool(game.friendly_robber),
             number_placement="official_spiral",
+            fixed_seating=is_fixed,
         )
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d = {
             "seed": self.seed,
             "vps_to_win": self.vps_to_win,
             "discard_limit": self.discard_limit,
@@ -186,6 +193,9 @@ class GameSnapshot:
             "number_placement": self.number_placement,
             "action_records": [serialize_action_record(r) for r in self.action_records],
         }
+        if self.fixed_seating:
+            d["fixed_seating"] = True
+        return d
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "GameSnapshot":
@@ -195,6 +205,7 @@ class GameSnapshot:
             discard_limit=int(data.get("discard_limit", 7)),
             friendly_robber=bool(data.get("friendly_robber", False)),
             number_placement=str(data.get("number_placement", "official_spiral")),
+            fixed_seating=bool(data.get("fixed_seating", False)),
             action_records=tuple(
                 deserialize_action_record(r) for r in data["action_records"]
             ),
@@ -219,6 +230,15 @@ def replay_snapshot(
 ) -> Game:
     """Deterministically reconstruct the exact Game state from a GameSnapshot."""
     seated = list(players) if players is not None else make_default_players()
+    if snapshot.fixed_seating:
+        # Invert State.__init__'s internal shuffle so state.colors == (RED, BLUE, ORANGE, WHITE).
+        fixed_colors = (Color.RED, Color.BLUE, Color.ORANGE, Color.WHITE)
+        by_color = {p.color: p for p in seated}
+        perm = random.Random(snapshot.seed).sample([0, 1, 2, 3], 4)
+        pre = [None, None, None, None]
+        for out_i, in_i in enumerate(perm):
+            pre[in_i] = by_color[fixed_colors[out_i]]
+        seated = pre  # type: ignore[assignment]
     game = Game(
         players=seated,
         seed=snapshot.seed,
@@ -231,5 +251,20 @@ def replay_snapshot(
         act = rec.action
         if act.action_type in (ActionType.ROLL, ActionType.BUY_DEVELOPMENT_CARD):
             act = Action(act.color, act.action_type, None)
-        game.execute(act, validate_action=validate, action_record=rec)
+        # External v2 TradeSession commits CONFIRM_TRADE directly from PLAY_TURN.
+        if act.action_type == ActionType.CONFIRM_TRADE:
+            if validate:
+                val = act.value
+                if not isinstance(val, tuple) or len(val) != 11:
+                    raise ValueError(f"Invalid CONFIRM_TRADE payload in replay: {val!r}")
+                give, ask, partner = val[:5], val[5:10], val[10]
+                if partner == act.color or partner not in game.state.colors:
+                    raise ValueError(f"Invalid CONFIRM_TRADE partner in replay: {partner!r}")
+                if not player_resource_freqdeck_contains(game.state, act.color, list(give)):
+                    raise ValueError(f"Replay CONFIRM_TRADE offerer {act.color} lacks {give}")
+                if not player_resource_freqdeck_contains(game.state, partner, list(ask)):
+                    raise ValueError(f"Replay CONFIRM_TRADE partner {partner} lacks {ask}")
+            game.execute(act, validate_action=False, action_record=rec)
+        else:
+            game.execute(act, validate_action=validate, action_record=rec)
     return game

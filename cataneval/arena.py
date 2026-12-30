@@ -1,0 +1,1884 @@
+"""Full 4-player CatanEval v2 Arena: Williams blocks, external TradeSession, batched discards, decision-level resume."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import random
+import threading
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from catanatron.game import Game
+from catanatron.models.enums import (
+    RESOURCES,
+    Action,
+    ActionPrompt,
+    ActionRecord,
+    ActionType,
+)
+from catanatron.models.player import Color
+from catanatron.players import ValueFunctionPlayer
+from catanatron.state_functions import (
+    get_player_freqdeck,
+    player_key,
+    player_resource_freqdeck_contains,
+)
+
+from .agents import (
+    AnthropicAgent,
+    BaseAgent,
+    ClaudeCodeAgent,
+    GeminiAgent,
+    OpenAICompatibleAgent,
+    QuotaExhaustedError,
+    _estimate_cost,
+    _http_post_json,
+    create_agent,
+)
+from .fast_catan import install_fast_rollouts
+from .render import render_position
+from .replay import (
+    COLOR_BY_VALUE,
+    GameSnapshot,
+    derive_seed,
+    deserialize_action,
+    serialize_action,
+    shuffled_actions_for_position,
+)
+from .scorer import DEFAULT_DICE_LIST_LENGTH, _choose_steal_resource, generate_dice_stream
+from .trading import (
+    BOT_PROPOSE_MARGIN_DEFAULT,
+    MAX_CARDS_PER_SIDE_DEFAULT,
+    MAX_OFFERS_PER_TURN_DEFAULT,
+    TradeOffer,
+    TradeRecord,
+    TradeResponse,
+    TradeValueFunctionBot,
+    can_offer_domestic_trade,
+    commit_domestic_trade,
+    random_valid_trade_offer,
+    responder_can_afford,
+    validate_trade_offer,
+    verify_game_invariants,
+)
+from .v2_prompts import (
+    V2_PROMPT_VERSION,
+    build_batched_discard_prompt,
+    build_trade_confirm_prompt,
+    build_trade_response_prompt,
+    build_turn_user_prompt,
+    build_v2_system_prompt,
+    parse_batched_discard_action,
+    parse_trade_confirm_action,
+    parse_trade_response_action,
+    parse_turn_action,
+)
+
+# Seat colors are permanently bound to seats 0..3 so color is never confounded with agent.
+SEAT_COLORS: Tuple[Color, Color, Color, Color] = (
+    Color.RED,
+    Color.BLUE,
+    Color.ORANGE,
+    Color.WHITE,
+)
+
+# Three complementary 4x4 Williams squares:
+# - Within EVERY single block (4 games): each agent plays each seat once AND directly precedes
+#   every other agent once within seats (0->1, 1->2, 2->3).
+# - Across every 3 blocks: the cyclic wraparound transitions (WHITE -> RED) also cover all 12
+#   directed agent pairs exactly once.
+WILLIAMS_SQUARES: Tuple[Tuple[Tuple[int, int, int, int], ...], ...] = (
+    (
+        (0, 1, 3, 2),
+        (1, 2, 0, 3),
+        (2, 3, 1, 0),
+        (3, 0, 2, 1),
+    ),
+    (
+        (0, 2, 1, 3),
+        (2, 3, 0, 1),
+        (3, 1, 2, 0),
+        (1, 0, 3, 2),
+    ),
+    (
+        (0, 3, 2, 1),
+        (3, 1, 0, 2),
+        (1, 2, 3, 0),
+        (2, 0, 1, 3),
+    ),
+)
+WILLIAMS_SQUARE: Tuple[Tuple[int, int, int, int], ...] = WILLIAMS_SQUARES[0]
+
+
+class BudgetCapExceededError(RuntimeError):
+    """Raised before making a call when worst-case spend would exceed max_budget_usd."""
+
+
+class ArenaAPIError(RuntimeError):
+    """Raised when an LLM API / subprocess call fails; pauses arena cleanly without fallback."""
+
+
+def create_fixed_seat_game(
+    seed: int,
+    vps_to_win: int = 10,
+    discard_limit: int = 7,
+    friendly_robber: bool = False,
+    player_cls: type = ValueFunctionPlayer,
+) -> Game:
+    """Create a deterministic 4-player Game with exact fixed seating order SEAT_COLORS.
+
+    Inverts Catanatron `State.__init__`'s internal `self.random.sample(players, 4)` so the map,
+    dev deck, and RNG match `seed` while `game.state.colors == (RED, BLUE, ORANGE, WHITE)` ALWAYS.
+    """
+    probe_rng = random.Random(seed)
+    perm = probe_rng.sample([0, 1, 2, 3], 4)
+    pre_colors: List[Optional[Color]] = [None, None, None, None]
+    for out_idx, in_idx in enumerate(perm):
+        pre_colors[in_idx] = SEAT_COLORS[out_idx]
+    players = [player_cls(c) for c in pre_colors]  # type: ignore[arg-type]
+    game = Game(
+        players=players,
+        seed=seed,
+        discard_limit=discard_limit,
+        friendly_robber=friendly_robber,
+        vps_to_win=vps_to_win,
+    )
+    if tuple(game.state.colors) != SEAT_COLORS:
+        raise RuntimeError(
+            f"Fixed seating assertion failed: got {game.state.colors}, expected {SEAT_COLORS}"
+        )
+    return game
+
+
+@dataclass
+class LLMCallResult:
+    text: str
+    stop_reason: str = ""
+    resolved_model: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    thinking_tokens: int = 0
+    latency_s: float = 0.0
+    estimated_cost_usd: float = 0.0
+    list_equiv_cost_usd: float = 0.0
+
+
+def _is_truncated_stop(stop_reason: str) -> bool:
+    return stop_reason.strip().upper() in ("MAX_TOKENS", "LENGTH")
+
+
+_GEMINI_RATE_LOCK = threading.Lock()
+_GEMINI_LAST_CALL_T = 0.0
+
+
+def _call_llm_agent(agent: BaseAgent, sys_prompt: str, user_prompt: str) -> LLMCallResult:
+    """Invoke any v1 LLM adapter with custom v2 prompts. Raises QuotaExhaustedError or ArenaAPIError on failure."""
+    global _GEMINI_LAST_CALL_T
+    t0 = time.perf_counter()
+
+    if isinstance(agent, GeminiAgent):
+        if agent.min_interval_s > 0.0:
+            with _GEMINI_RATE_LOCK:
+                now = time.perf_counter()
+                if _GEMINI_LAST_CALL_T > 0.0:
+                    wait = agent.min_interval_s - (now - _GEMINI_LAST_CALL_T)
+                    if wait > 0:
+                        time.sleep(wait)
+                _GEMINI_LAST_CALL_T = time.perf_counter()
+                agent._last_call_t = _GEMINI_LAST_CALL_T
+        url, headers, payload = agent.build_request(sys_prompt, user_prompt)
+        try:
+            data = _http_post_json(
+                url,
+                headers,
+                payload,
+                max_retries=3 if agent.free_tier else 4,
+                raise_quota_on_429=agent.free_tier,
+            )
+        except QuotaExhaustedError:
+            raise
+        except Exception as exc:
+            raise ArenaAPIError(f"Gemini API error: {exc}") from exc
+        dt = time.perf_counter() - t0
+        cands = data.get("candidates") or []
+        parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+        text = "\n".join(p.get("text", "") for p in parts if not p.get("thought"))
+        stop = str(cands[0].get("finishReason") or "") if cands else ""
+        meta = data.get("usageMetadata") or {}
+        in_tok = int(meta.get("promptTokenCount") or 0)
+        out_tok = int(meta.get("candidatesTokenCount") or 0)
+        think_tok = int(meta.get("thoughtsTokenCount") or 0)
+        cost = _estimate_cost(in_tok, out_tok + think_tok, agent.input_cost_per_m, agent.output_cost_per_m)
+        return LLMCallResult(
+            text=text,
+            stop_reason=stop,
+            resolved_model=str(data.get("modelVersion") or agent.model),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            thinking_tokens=think_tok,
+            latency_s=dt,
+            estimated_cost_usd=cost,
+        )
+
+    if isinstance(agent, ClaudeCodeAgent):
+        import subprocess
+
+        cmd = agent.build_command(sys_prompt)
+        env = agent.build_subprocess_env()
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=user_prompt,
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=agent.timeout_s,
+            )
+        except Exception as exc:
+            raise ArenaAPIError(f"Claude Code subprocess error: {exc}") from exc
+        dt = time.perf_counter() - t0
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or "").strip()
+            if not err_msg and proc.stdout:
+                try:
+                    err_msg = str((json.loads(proc.stdout) or {}).get("result") or proc.stdout)[:500]
+                except Exception:
+                    err_msg = proc.stdout.strip()[:500]
+            low = err_msg.lower()
+            if any(k in low for k in ("rate limit", "quota", "usage limit", "hit your limit", "limit reached", "resets ")):
+                raise QuotaExhaustedError(f"Claude Code plan limit reached: {err_msg}")
+            raise ArenaAPIError(f"claude -p exited {proc.returncode}: {err_msg[:500]}")
+        try:
+            data = json.loads(proc.stdout)
+        except Exception as exc:
+            raise ArenaAPIError(f"Claude Code invalid JSON output: {exc}") from exc
+        if data.get("is_error"):
+            err_text = str(data.get("result") or "Claude Code error")
+            low = err_text.lower()
+            if any(k in low for k in ("rate limit", "quota", "usage limit", "hit your limit", "limit reached", "resets ")):
+                raise QuotaExhaustedError(f"Claude Code plan limit reached: {err_text}")
+            raise ArenaAPIError(f"Claude Code error: {err_text}")
+        usage = data.get("usage") or {}
+        in_tok = (
+            int(usage.get("input_tokens") or 0)
+            + int(usage.get("cache_creation_input_tokens") or 0)
+            + int(usage.get("cache_read_input_tokens") or 0)
+        )
+        out_tok = int(usage.get("output_tokens") or 0)
+        out_details = usage.get("output_tokens_details") or {}
+        think_tok = int(out_details.get("thinking_tokens") or 0)
+        model_usage = data.get("modelUsage") or {}
+        resolved = agent.model
+        if isinstance(model_usage, dict) and model_usage:
+            fk = next(iter(model_usage.keys()))
+            resolved = str((model_usage[fk] or {}).get("canonicalModel") or fk)
+        return LLMCallResult(
+            text=str(data.get("result") or ""),
+            stop_reason=str(data.get("stop_reason") or ""),
+            resolved_model=resolved,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            thinking_tokens=think_tok,
+            latency_s=dt,
+            estimated_cost_usd=0.0,
+            list_equiv_cost_usd=float(data.get("total_cost_usd") or 0.0),
+        )
+
+    if isinstance(agent, OpenAICompatibleAgent):
+        payload = agent.build_payload(sys_prompt, user_prompt)
+        headers = {"Content-Type": "application/json"}
+        if agent.api_key:
+            headers["Authorization"] = f"Bearer {agent.api_key}"
+        try:
+            data = _http_post_json(agent.base_url, headers, payload, timeout_s=180.0)
+        except QuotaExhaustedError:
+            raise
+        except Exception as exc:
+            raise ArenaAPIError(f"OpenAI-compatible API error: {exc}") from exc
+        dt = time.perf_counter() - t0
+        choices = data.get("choices") or []
+        msg = (choices[0].get("message") or {}) if choices else {}
+        text = msg.get("content") or ""
+        stop = str(choices[0].get("finish_reason") or "") if choices else ""
+        if msg.get("refusal") and not text:
+            stop = "refusal"
+        usage = data.get("usage") or {}
+        in_tok = int(usage.get("prompt_tokens") or 0)
+        out_tok = int(usage.get("completion_tokens") or 0)
+        comp_details = usage.get("completion_tokens_details") or {}
+        think_tok = int(comp_details.get("reasoning_tokens") or 0)
+        cost = _estimate_cost(in_tok, out_tok, agent.input_cost_per_m, agent.output_cost_per_m)
+        return LLMCallResult(
+            text=text,
+            stop_reason=stop,
+            resolved_model=str(data.get("model") or agent.model),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            thinking_tokens=think_tok,
+            latency_s=dt,
+            estimated_cost_usd=cost,
+        )
+
+    if isinstance(agent, AnthropicAgent):
+        payload = agent.build_payload(sys_prompt, user_prompt)
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": agent.api_key,
+            "anthropic-version": "2023-06-01",
+        }
+        try:
+            data = _http_post_json(agent.base_url, headers, payload)
+        except QuotaExhaustedError:
+            raise
+        except Exception as exc:
+            raise ArenaAPIError(f"Anthropic API error: {exc}") from exc
+        dt = time.perf_counter() - t0
+        text = "\n".join(
+            b.get("text", "") for b in (data.get("content") or []) if b.get("type") == "text"
+        )
+        usage = data.get("usage") or {}
+        in_tok = int(usage.get("input_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or 0)
+        cost = _estimate_cost(in_tok, out_tok, agent.input_cost_per_m, agent.output_cost_per_m)
+        return LLMCallResult(
+            text=text,
+            stop_reason=str(data.get("stop_reason") or ""),
+            resolved_model=str(data.get("model") or agent.model),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            latency_s=dt,
+            estimated_cost_usd=cost,
+        )
+
+    raise TypeError(f"Unsupported LLM agent type for arena: {type(agent)!r}")
+
+
+def _worst_case_call_cost(agent: BaseAgent, prompt_chars: int) -> float:
+    """Conservative upper bound on a single LLM call's cash USD cost (for pre-call budget check)."""
+    if isinstance(agent, ClaudeCodeAgent):
+        return 0.0
+    in_p = float(getattr(agent, "input_cost_per_m", 0.0))
+    out_p = float(getattr(agent, "output_cost_per_m", 0.0))
+    max_tok = int(getattr(agent, "max_tokens", 4096))
+    # Use chars // 2 (conservative even for number-dense board/coordinate prompts).
+    est_in = max(500, prompt_chars // 2)
+    return _estimate_cost(est_in, max_tok, in_p, out_p)
+
+
+def _load_jsonl(path: Path, repair_torn_tail: bool = True) -> List[Dict[str, Any]]:
+    """Load JSONL entries cleanly; if the final line was torn mid-write, truncate to last valid newline."""
+    if not path.exists():
+        return []
+    raw_bytes = path.read_bytes()
+    if not raw_bytes:
+        return []
+
+    lines = raw_bytes.splitlines(keepends=True)
+    entries: List[Dict[str, Any]] = []
+    valid_end = 0
+    needs_truncate = False
+    needs_trailing_newline = False
+
+    for idx, line_bytes in enumerate(lines):
+        stripped = line_bytes.strip()
+        if not stripped:
+            valid_end += len(line_bytes)
+            continue
+        try:
+            obj = json.loads(stripped.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            if idx == len(lines) - 1 and repair_torn_tail:
+                needs_truncate = True
+                break
+            raise
+        entries.append(obj)
+        valid_end += len(line_bytes)
+        if idx == len(lines) - 1 and not line_bytes.endswith(b"\n"):
+            needs_trailing_newline = True
+
+    if repair_torn_tail and needs_truncate:
+        with path.open("r+b") as f:
+            f.truncate(valid_end)
+            f.flush()
+            os.fsync(f.fileno())
+    elif repair_torn_tail and needs_trailing_newline:
+        with path.open("ab") as f:
+            f.write(b"\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    return entries
+
+
+def _append_log(path: Optional[Path], entry: Dict[str, Any]) -> None:
+    """Append one JSONL record durably (flush + fsync)."""
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(entry) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+class CallBudgetTracker:
+    """Thread-safe pre-call worst-case budget reservation + immediate per-call audit ledger."""
+
+    def __init__(
+        self,
+        game_id: str,
+        max_budget_usd: Optional[float],
+        spent_usd_ref: Optional[List[float]],
+        calls_log_path: Optional[Path] = None,
+    ) -> None:
+        self.game_id = game_id
+        self.max_budget_usd = max_budget_usd
+        self.spent_usd_ref = spent_usd_ref
+        self.calls_log_path = calls_log_path
+        self._lock = threading.Lock()
+        self._reserved_usd = 0.0
+
+    def reserve(self, worst_case_usd: float) -> float:
+        with self._lock:
+            if self.max_budget_usd is not None and self.spent_usd_ref is not None:
+                if self.spent_usd_ref[0] + self._reserved_usd + worst_case_usd > self.max_budget_usd:
+                    raise BudgetCapExceededError(
+                        f"Worst-case next call (${worst_case_usd:.4f}) would exceed budget cap "
+                        f"(${self.spent_usd_ref[0] + self._reserved_usd:.4f} / ${self.max_budget_usd:.2f})"
+                    )
+            self._reserved_usd += worst_case_usd
+            return worst_case_usd
+
+    def release(self, reserved: float) -> None:
+        with self._lock:
+            self._reserved_usd = max(0.0, self._reserved_usd - reserved)
+
+    def settle(
+        self,
+        reserved: float,
+        actual_cost_usd: float,
+        audit_record: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        with self._lock:
+            self._reserved_usd = max(0.0, self._reserved_usd - reserved)
+            if self.spent_usd_ref is not None:
+                self.spent_usd_ref[0] += actual_cost_usd
+            if audit_record is not None and self.calls_log_path is not None:
+                _append_log(self.calls_log_path, audit_record)
+
+
+class SeatPlayer:
+    """Uniform v2 Arena interface implemented by both fast bots and LLM adapters."""
+
+    def __init__(self, spec: str, seat_label: Optional[str] = None) -> None:
+        self.spec = spec
+        self.label = seat_label or spec
+        self.is_llm = False
+
+    def choose_turn(
+        self,
+        game: Game,
+        color: Color,
+        ordered_actions: Sequence[Action],
+        can_trade: bool,
+        offers_this_turn: int,
+        max_offers_per_turn: int,
+        max_cards_per_side: int,
+        prior_offers: set[Tuple[int, ...]],
+        trade_ledger: Sequence[TradeRecord],
+        rng: random.Random,
+        tracker: CallBudgetTracker,
+        step_num: int,
+    ) -> Tuple[str, Any, Dict[str, Any]]:
+        raise NotImplementedError
+
+    def choose_trade_response(
+        self,
+        game: Game,
+        responder: Color,
+        offer: TradeOffer,
+        trade_ledger: Sequence[TradeRecord],
+        rng: random.Random,
+        tracker: CallBudgetTracker,
+        step_num: int,
+    ) -> Tuple[str, Dict[str, Any]]:
+        raise NotImplementedError
+
+    def choose_trade_confirm(
+        self,
+        game: Game,
+        offerer: Color,
+        offer: TradeOffer,
+        acceptors: Sequence[Color],
+        trade_ledger: Sequence[TradeRecord],
+        rng: random.Random,
+        tracker: CallBudgetTracker,
+        step_num: int,
+    ) -> Tuple[Optional[Color], Dict[str, Any]]:
+        raise NotImplementedError
+
+    def choose_batched_discard(
+        self,
+        game: Game,
+        color: Color,
+        discard_count: int,
+        trade_ledger: Sequence[TradeRecord],
+        rng: random.Random,
+        tracker: CallBudgetTracker,
+        step_num: int,
+    ) -> Tuple[Tuple[int, int, int, int, int], Dict[str, Any]]:
+        raise NotImplementedError
+
+
+class BotSeatPlayer(SeatPlayer):
+    """Fast deterministic bot seat supporting first_legal, random, random_trade, value_fn, and trade_value_fn."""
+
+    def __init__(
+        self,
+        spec: str,
+        seat_label: Optional[str] = None,
+        propose_margin: float = BOT_PROPOSE_MARGIN_DEFAULT,
+    ) -> None:
+        super().__init__(spec=spec, seat_label=seat_label)
+        self.mode = spec
+        self._vf_name = "contender" if spec.endswith(":contender") else "base"
+        self._trade_bot: Optional[TradeValueFunctionBot] = None
+        if spec.startswith("trade_value_fn"):
+            self._trade_bot = TradeValueFunctionBot(
+                value_fn=self._vf_name,
+                propose_margin=propose_margin,
+                propose_trades=True,
+            )
+        elif spec.startswith("value_fn"):
+            self._trade_bot = TradeValueFunctionBot(
+                value_fn=self._vf_name,
+                propose_margin=propose_margin,
+                propose_trades=False,
+            )
+
+    def _vf_choose_move(
+        self, game: Game, color: Color, ordered_actions: Sequence[Action], rng: random.Random
+    ) -> Action:
+        sim = game.copy()
+        sim_rng = random.Random(rng.randrange(1 << 60))
+        sim.random = sim_rng
+        sim.state.random = sim_rng
+        bot = ValueFunctionPlayer(color, params=ValueFunctionPlayer.Params(value_fn=self._vf_name))
+        return bot.decide(sim, list(ordered_actions))
+
+    def choose_turn(
+        self,
+        game,
+        color,
+        ordered_actions,
+        can_trade,
+        offers_this_turn,
+        max_offers_per_turn,
+        max_cards_per_side,
+        prior_offers,
+        trade_ledger,
+        rng,
+        tracker,
+        step_num,
+    ):
+        if self.mode == "first_legal":
+            return ("move", ordered_actions[0], {"calls": 0})
+
+        if self.mode == "random_trade" and can_trade and rng.random() < 0.35:
+            offer = random_valid_trade_offer(
+                game,
+                color,
+                rng,
+                offers_this_turn=offers_this_turn,
+                prior_offers=prior_offers,
+                max_offers_per_turn=max_offers_per_turn,
+                max_cards_per_side=max_cards_per_side,
+            )
+            if offer is not None:
+                return ("trade", offer, {"calls": 0})
+
+        if self.mode.startswith("trade_value_fn") and can_trade and self._trade_bot is not None:
+            offer = self._trade_bot.maybe_propose_trade(
+                game,
+                color,
+                offers_this_turn=offers_this_turn,
+                prior_offers=prior_offers,
+                max_offers_per_turn=max_offers_per_turn,
+                max_cards_per_side=max_cards_per_side,
+            )
+            if offer is not None:
+                return ("trade", offer, {"calls": 0})
+
+        if self.mode in ("random", "random_trade"):
+            return ("move", rng.choice(list(ordered_actions)), {"calls": 0})
+
+        return ("move", self._vf_choose_move(game, color, ordered_actions, rng), {"calls": 0})
+
+    def choose_trade_response(self, game, responder, offer, trade_ledger, rng, tracker, step_num):
+        if not responder_can_afford(game, responder, offer.ask):
+            return ("reject", {"calls": 0})
+        if self.mode == "first_legal":
+            return ("reject", {"calls": 0})
+        if self.mode in ("random", "random_trade"):
+            return ("accept" if rng.random() < 0.5 else "reject", {"calls": 0})
+        if self.mode.startswith("trade_value_fn") and self._trade_bot is not None:
+            return (self._trade_bot.decide_trade_response(game, responder, offer), {"calls": 0})
+        return ("reject", {"calls": 0})
+
+    def choose_trade_confirm(self, game, offerer, offer, acceptors, trade_ledger, rng, tracker, step_num):
+        if not acceptors:
+            return (None, {"calls": 0})
+        if self.mode == "first_legal":
+            return (None, {"calls": 0})
+        if self.mode in ("random", "random_trade"):
+            return (rng.choice(list(acceptors)), {"calls": 0})
+        if self._trade_bot is not None:
+            return (self._trade_bot.decide_trade_confirm(game, offerer, offer, acceptors), {"calls": 0})
+        return (None, {"calls": 0})
+
+    def choose_batched_discard(self, game, color, discard_count, trade_ledger, rng, tracker, step_num):
+        if self.mode == "first_legal":
+            hand = get_player_freqdeck(game.state, color)
+            arr = [0, 0, 0, 0, 0]
+            rem = discard_count
+            for i in range(5):
+                take = min(hand[i], rem)
+                arr[i] = take
+                rem -= take
+                if rem == 0:
+                    break
+            return ((arr[0], arr[1], arr[2], arr[3], arr[4]), {"calls": 0})
+        if self.mode in ("random", "random_trade"):
+            hand = get_player_freqdeck(game.state, color)
+            cards: List[int] = []
+            for i in range(5):
+                cards.extend([i] * hand[i])
+            picked = rng.sample(cards, discard_count)
+            arr = [0, 0, 0, 0, 0]
+            for idx in picked:
+                arr[idx] += 1
+            return ((arr[0], arr[1], arr[2], arr[3], arr[4]), {"calls": 0})
+        assert self._trade_bot is not None
+        return (self._trade_bot.decide_batched_discard(game, color, discard_count), {"calls": 0})
+
+
+class LLMSeatPlayer(SeatPlayer):
+    """LLM seat backed by any v1 provider adapter, with strict JSON parsing, 1-retry fallback, and full audit logging."""
+
+    def __init__(
+        self,
+        spec: str,
+        agent: BaseAgent,
+        seat_label: Optional[str] = None,
+        enable_trading: bool = True,
+        max_offers_per_turn: int = MAX_OFFERS_PER_TURN_DEFAULT,
+        max_cards_per_side: int = MAX_CARDS_PER_SIDE_DEFAULT,
+    ) -> None:
+        super().__init__(spec=spec, seat_label=seat_label)
+        self.agent = agent
+        self.is_llm = True
+        self.enable_trading = enable_trading
+        self.max_offers_per_turn = max_offers_per_turn
+        self.max_cards_per_side = max_cards_per_side
+        self.sys_prompt = build_v2_system_prompt(
+            enable_trading=enable_trading,
+            max_offers=max_offers_per_turn,
+            max_cards=max_cards_per_side,
+        )
+
+    def _invoke_and_record(
+        self,
+        user_prompt: str,
+        tracker: CallBudgetTracker,
+        step_num: int,
+        phase: str,
+        attempt: int,
+        color: Color,
+    ) -> Tuple[LLMCallResult, float]:
+        """Reserve budget, execute one LLM call, and release reservation on error. Caller settles with parse status."""
+        worst = _worst_case_call_cost(self.agent, len(self.sys_prompt) + len(user_prompt))
+        reserved = tracker.reserve(worst)
+        try:
+            res = _call_llm_agent(self.agent, self.sys_prompt, user_prompt)
+            return res, reserved
+        except Exception:
+            tracker.release(reserved)
+            raise
+
+    def _settle_call(
+        self,
+        tracker: CallBudgetTracker,
+        reserved: float,
+        res: LLMCallResult,
+        step_num: int,
+        phase: str,
+        attempt: int,
+        color: Color,
+        parse_ok: bool,
+        parse_error: str,
+    ) -> Dict[str, Any]:
+        audit = {
+            "game_id": tracker.game_id,
+            "step": step_num,
+            "phase": phase,
+            "attempt": attempt,
+            "color": color.value,
+            "agent": self.label,
+            "resolved_model": res.resolved_model,
+            "stop_reason": res.stop_reason,
+            "truncated": _is_truncated_stop(res.stop_reason),
+            "input_tokens": res.input_tokens,
+            "output_tokens": res.output_tokens,
+            "thinking_tokens": res.thinking_tokens,
+            "latency_s": round(res.latency_s, 3),
+            "cost_usd": round(res.estimated_cost_usd, 6),
+            "list_equiv_cost_usd": round(res.list_equiv_cost_usd, 6),
+            "parse_ok": parse_ok,
+            "parse_error": parse_error,
+            "raw_response": res.text,
+        }
+        tracker.settle(reserved, res.estimated_cost_usd, audit_record=audit)
+        return audit
+
+    @staticmethod
+    def _empty_tel() -> Dict[str, Any]:
+        return {
+            "calls": 0,
+            "retries": 0,
+            "truncations": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "thinking_tokens": 0,
+            "latency_s": 0.0,
+            "cost_usd": 0.0,
+            "list_equiv_cost_usd": 0.0,
+            "invalid_move": 0,
+            "invalid_trade": 0,
+            "resolved_model": "",
+            "stop_reason": "",
+            "parse_error": "",
+            "raw_response": "",
+        }
+
+    @staticmethod
+    def _accum_tel(tel: Dict[str, Any], res: LLMCallResult, parse_error: str) -> None:
+        tel["calls"] += 1
+        if _is_truncated_stop(res.stop_reason):
+            tel["truncations"] += 1
+        tel["input_tokens"] += res.input_tokens
+        tel["output_tokens"] += res.output_tokens
+        tel["thinking_tokens"] += res.thinking_tokens
+        tel["latency_s"] += res.latency_s
+        tel["cost_usd"] += res.estimated_cost_usd
+        tel["list_equiv_cost_usd"] += res.list_equiv_cost_usd
+        tel["resolved_model"] = res.resolved_model
+        tel["stop_reason"] = res.stop_reason
+        tel["parse_error"] = parse_error
+        tel["raw_response"] = res.text
+
+    @staticmethod
+    def _ledger_lines(trade_ledger: Sequence[TradeRecord]) -> List[str]:
+        return [r.public_summary() for r in trade_ledger[-15:]]
+
+    @staticmethod
+    def _fallback_move(ordered_actions: Sequence[Action], rng: random.Random) -> Action:
+        for act in ordered_actions:
+            if act.action_type == ActionType.END_TURN:
+                return act
+        return rng.choice(list(ordered_actions))
+
+    def choose_turn(
+        self,
+        game,
+        color,
+        ordered_actions,
+        can_trade,
+        offers_this_turn,
+        max_offers_per_turn,
+        max_cards_per_side,
+        prior_offers,
+        trade_ledger,
+        rng,
+        tracker,
+        step_num,
+    ):
+        pos_text, _ = render_position(
+            game,
+            playable_actions=ordered_actions,
+            viewer=color,
+            trade_ledger_lines=self._ledger_lines(trade_ledger),
+        )
+        offers_left = max(0, max_offers_per_turn - offers_this_turn)
+        tel = self._empty_tel()
+        retry_err: Optional[str] = None
+        for attempt in range(2):
+            up = build_turn_user_prompt(
+                pos_text,
+                num_moves=len(ordered_actions),
+                can_trade=can_trade,
+                offers_left=offers_left,
+                max_cards=max_cards_per_side,
+                retry_error=retry_err,
+            )
+            res, reserved = self._invoke_and_record(up, tracker, step_num, "turn", attempt + 1, color)
+            parsed = parse_turn_action(res.text, len(ordered_actions), allow_trade=can_trade)
+
+            if parsed.kind == "move" and parsed.move_number is not None:
+                self._settle_call(tracker, reserved, res, step_num, "turn", attempt + 1, color, True, "")
+                self._accum_tel(tel, res, "")
+                return ("move", ordered_actions[parsed.move_number - 1], tel)
+
+            if parsed.kind == "trade" and parsed.give is not None and parsed.ask is not None:
+                ok, reason = validate_trade_offer(
+                    game,
+                    color,
+                    parsed.give,
+                    parsed.ask,
+                    offers_this_turn=offers_this_turn,
+                    max_offers_per_turn=max_offers_per_turn,
+                    max_cards_per_side=max_cards_per_side,
+                    prior_offers_since_hand_change=prior_offers,
+                )
+                if ok:
+                    self._settle_call(tracker, reserved, res, step_num, "turn", attempt + 1, color, True, "")
+                    self._accum_tel(tel, res, "")
+                    return ("trade", TradeOffer(offerer=color, give=parsed.give, ask=parsed.ask), tel)
+                retry_err = reason
+                self._settle_call(tracker, reserved, res, step_num, "turn", attempt + 1, color, False, reason)
+                self._accum_tel(tel, res, reason)
+                if attempt == 0:
+                    tel["retries"] += 1
+                else:
+                    tel["invalid_trade"] += 1
+            else:
+                retry_err = parsed.error
+                self._settle_call(tracker, reserved, res, step_num, "turn", attempt + 1, color, False, parsed.error)
+                self._accum_tel(tel, res, parsed.error)
+                if attempt == 0:
+                    tel["retries"] += 1
+                else:
+                    tel["invalid_move"] += 1
+
+        return ("move", self._fallback_move(ordered_actions, rng), tel)
+
+    def choose_trade_response(self, game, responder, offer, trade_ledger, rng, tracker, step_num):
+        pos_text, _ = render_position(
+            game,
+            playable_actions=[],
+            viewer=responder,
+            trade_ledger_lines=self._ledger_lines(trade_ledger),
+            include_legal_moves=False,
+        )
+        tel = self._empty_tel()
+        retry_err: Optional[str] = None
+        for attempt in range(2):
+            up = build_trade_response_prompt(pos_text, offer, responder, retry_error=retry_err)
+            res, reserved = self._invoke_and_record(
+                up, tracker, step_num, "trade_response", attempt + 1, responder
+            )
+            parsed = parse_trade_response_action(res.text)
+            if parsed.kind in ("accept", "reject"):
+                self._settle_call(
+                    tracker, reserved, res, step_num, "trade_response", attempt + 1, responder, True, ""
+                )
+                self._accum_tel(tel, res, "")
+                return (parsed.kind, tel)
+            retry_err = parsed.error
+            self._settle_call(
+                tracker, reserved, res, step_num, "trade_response", attempt + 1, responder, False, parsed.error
+            )
+            self._accum_tel(tel, res, parsed.error)
+            if attempt == 0:
+                tel["retries"] += 1
+            else:
+                tel["invalid_trade"] += 1
+        return ("reject", tel)
+
+    def choose_trade_confirm(self, game, offerer, offer, acceptors, trade_ledger, rng, tracker, step_num):
+        pos_text, _ = render_position(
+            game,
+            playable_actions=[],
+            viewer=offerer,
+            trade_ledger_lines=self._ledger_lines(trade_ledger),
+            include_legal_moves=False,
+        )
+        tel = self._empty_tel()
+        retry_err: Optional[str] = None
+        for attempt in range(2):
+            up = build_trade_confirm_prompt(pos_text, offer, acceptors, retry_error=retry_err)
+            res, reserved = self._invoke_and_record(
+                up, tracker, step_num, "trade_confirm", attempt + 1, offerer
+            )
+            parsed = parse_trade_confirm_action(res.text, acceptors)
+            if parsed.kind == "cancel":
+                self._settle_call(
+                    tracker, reserved, res, step_num, "trade_confirm", attempt + 1, offerer, True, ""
+                )
+                self._accum_tel(tel, res, "")
+                return (None, tel)
+            if parsed.kind == "confirm" and parsed.partner is not None:
+                self._settle_call(
+                    tracker, reserved, res, step_num, "trade_confirm", attempt + 1, offerer, True, ""
+                )
+                self._accum_tel(tel, res, "")
+                return (COLOR_BY_VALUE[parsed.partner], tel)
+            retry_err = parsed.error
+            self._settle_call(
+                tracker, reserved, res, step_num, "trade_confirm", attempt + 1, offerer, False, parsed.error
+            )
+            self._accum_tel(tel, res, parsed.error)
+            if attempt == 0:
+                tel["retries"] += 1
+            else:
+                tel["invalid_trade"] += 1
+        return (None, tel)
+
+    def choose_batched_discard(self, game, color, discard_count, trade_ledger, rng, tracker, step_num):
+        pos_text, _ = render_position(
+            game,
+            playable_actions=[],
+            viewer=color,
+            trade_ledger_lines=self._ledger_lines(trade_ledger),
+            include_legal_moves=False,
+        )
+        tel = self._empty_tel()
+        retry_err: Optional[str] = None
+        for attempt in range(2):
+            up = build_batched_discard_prompt(pos_text, discard_count, retry_error=retry_err)
+            res, reserved = self._invoke_and_record(
+                up, tracker, step_num, "discard", attempt + 1, color
+            )
+            parsed = parse_batched_discard_action(res.text, discard_count)
+            if parsed.kind == "discard" and parsed.discard_cards is not None:
+                if player_resource_freqdeck_contains(game.state, color, list(parsed.discard_cards)):
+                    self._settle_call(
+                        tracker, reserved, res, step_num, "discard", attempt + 1, color, True, ""
+                    )
+                    self._accum_tel(tel, res, "")
+                    return (parsed.discard_cards, tel)
+                retry_err = "You do not hold all the resources you tried to discard."
+            else:
+                retry_err = parsed.error
+            self._settle_call(
+                tracker, reserved, res, step_num, "discard", attempt + 1, color, False, retry_err
+            )
+            self._accum_tel(tel, res, retry_err)
+            if attempt == 0:
+                tel["retries"] += 1
+            else:
+                tel["invalid_move"] += 1
+
+        # Seeded random valid discard fallback
+        hand = get_player_freqdeck(game.state, color)
+        pool: List[int] = []
+        for i in range(5):
+            pool.extend([i] * hand[i])
+        picked = rng.sample(pool, discard_count)
+        arr = [0, 0, 0, 0, 0]
+        for idx in picked:
+            arr[idx] += 1
+        return ((arr[0], arr[1], arr[2], arr[3], arr[4]), tel)
+
+
+def build_seat_player(
+    spec: str,
+    seat_label: Optional[str] = None,
+    enable_trading: bool = True,
+    max_offers_per_turn: int = MAX_OFFERS_PER_TURN_DEFAULT,
+    max_cards_per_side: int = MAX_CARDS_PER_SIDE_DEFAULT,
+    max_tokens: int = 4096,
+    effort: Optional[str] = None,
+    free_tier: bool = False,
+    min_interval_s: float = 0.0,
+    allow_unpriced: bool = False,
+    bot_propose_margin: float = BOT_PROPOSE_MARGIN_DEFAULT,
+) -> SeatPlayer:
+    """Create a SeatPlayer from a CLI agent spec (synchronous calls only; no batch pricing)."""
+    bot_exact = ("first_legal", "random", "random_trade", "value_fn", "trade_value_fn")
+    if spec in bot_exact or any(spec.startswith(p + ":") for p in ("value_fn", "trade_value_fn")):
+        return BotSeatPlayer(spec=spec, seat_label=seat_label, propose_margin=bot_propose_margin)
+    if spec.startswith("gemini:") and effort is not None:
+        raise ValueError(
+            "Gemini adapter does not map --effort yet; omit --effort when running Gemini seats."
+        )
+    agent = create_agent(
+        spec,
+        max_tokens=max_tokens,
+        effort=effort,
+        free_tier=free_tier,
+        min_interval_s=min_interval_s,
+        batch_pricing=False,
+        allow_unpriced=allow_unpriced,
+    )
+    return LLMSeatPlayer(
+        spec=spec,
+        agent=agent,
+        seat_label=seat_label,
+        enable_trading=enable_trading,
+        max_offers_per_turn=max_offers_per_turn,
+        max_cards_per_side=max_cards_per_side,
+    )
+
+
+def _rank_players_final(game: Game, winner: Optional[Color]) -> Tuple[Dict[Color, float], Dict[Color, int]]:
+    """Compute final placements (1.0=best .. 4.0=worst, average rank on VP ties) and actual VPs."""
+    state = game.state
+    vps: Dict[Color, int] = {}
+    primary_key: Dict[Color, Tuple[int, int]] = {}
+    for c in state.colors:
+        k = player_key(state, c)
+        vp = int(state.player_state[f"{k}_ACTUAL_VICTORY_POINTS"])
+        vps[c] = vp
+        is_win = 1 if (winner is not None and c == winner) else 0
+        primary_key[c] = (is_win, vp)
+
+    ordered = sorted(state.colors, key=lambda c: primary_key[c], reverse=True)
+    placements: Dict[Color, float] = {}
+    i = 0
+    while i < len(ordered):
+        j = i
+        while j + 1 < len(ordered) and primary_key[ordered[j + 1]] == primary_key[ordered[i]]:
+            j += 1
+        avg_place = 0.5 * (i + j) + 1.0
+        for t in range(i, j + 1):
+            placements[ordered[t]] = avg_place
+        i = j + 1
+    return placements, vps
+
+
+def _winning_color_turn_owner_only(game: Game) -> Optional[Color]:
+    """Official Catan rule: only the player whose turn it currently is can claim victory."""
+    state = game.state
+    turn_color = state.colors[state.current_turn_index]
+    tk = player_key(state, turn_color)
+    if state.player_state[f"{tk}_ACTUAL_VICTORY_POINTS"] >= game.vps_to_win:
+        return turn_color
+    return None
+
+
+def play_arena_game(
+    game_id: str,
+    board_seed: int,
+    seat_players: Sequence[SeatPlayer],  # length 4, bound to SEAT_COLORS (RED, BLUE, ORANGE, WHITE)
+    enable_trading: bool = True,
+    max_offers_per_turn: int = MAX_OFFERS_PER_TURN_DEFAULT,
+    max_cards_per_side: int = MAX_CARDS_PER_SIDE_DEFAULT,
+    max_turns: int = 250,
+    vps_to_win: int = 10,
+    decision_log_path: Optional[Path] = None,
+    calls_log_path: Optional[Path] = None,
+    max_budget_usd: Optional[float] = 50.0,
+    spent_usd_ref: Optional[List[float]] = None,
+    verify_invariants_each_step: bool = False,
+) -> Dict[str, Any]:
+    """Play (or resume mid-game from `decision_log_path`) one 4-player v2 Catan game.
+
+    - Uses exact fixed seating `SEAT_COLORS`, paired dice stream, and event-indexed steals.
+    - Checkpoints EVERY decision phase (`discard`, `move`, `trade_offer`, per-responder
+      `trade_response`, `trade_confirm`) durably with `flush+fsync`, plus every individual
+      LLM call (including failed retries) to `calls_log_path`.
+    - Raises `QuotaExhaustedError`, `BudgetCapExceededError`, or `ArenaAPIError` cleanly
+      without fallback moves.
+    """
+    if len(seat_players) != 4:
+        raise ValueError("Arena requires exactly 4 SeatPlayers")
+
+    install_fast_rollouts()
+    game = create_fixed_seat_game(seed=board_seed, vps_to_win=vps_to_win)
+    player_by_color: Dict[Color, SeatPlayer] = dict(zip(SEAT_COLORS, seat_players))
+    dice_list = generate_dice_stream(derive_seed("v2_dice", board_seed), DEFAULT_DICE_LIST_LENGTH)
+    extra_dice_rng = random.Random(derive_seed("v2_extra_dice", board_seed))
+    dice_idx = 0
+    steal_idx = 0
+
+    def next_dice() -> Tuple[int, int]:
+        nonlocal dice_idx
+        if dice_idx < len(dice_list):
+            d = dice_list[dice_idx]
+            dice_idx += 1
+            return d
+        return (extra_dice_rng.randint(1, 6), extra_dice_rng.randint(1, 6))
+
+    def execute_game_action(act: Action) -> ActionRecord:
+        nonlocal steal_idx
+        if act.action_type == ActionType.ROLL:
+            d = next_dice()
+            return game.execute(act, action_record=ActionRecord(action=act, result=d))
+        if act.action_type == ActionType.MOVE_ROBBER:
+            _, victim = act.value
+            if victim is not None:
+                stolen = _choose_steal_resource(
+                    game, victim, derive_seed("v2_steal", board_seed, steal_idx)
+                )
+                steal_idx += 1
+                return game.execute(act, action_record=ActionRecord(action=act, result=stolen))
+        return game.execute(act)
+
+    # Per-seat game stats
+    stats: Dict[Color, Dict[str, Any]] = {
+        c: {
+            "agent": player_by_color[c].label,
+            "spec": player_by_color[c].spec,
+            "seat": i,
+            "color": c.value,
+            "calls": 0,
+            "retries": 0,
+            "truncations": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "thinking_tokens": 0,
+            "latency_s": 0.0,
+            "cost_usd": 0.0,
+            "list_equiv_cost_usd": 0.0,
+            "invalid_moves": 0,
+            "invalid_trades": 0,
+            "offers_made": 0,
+            "offers_accepted_by_any": 0,
+            "trades_confirmed_as_offerer": 0,
+            "trades_confirmed_as_partner": 0,
+            "responses_asked": 0,
+            "responses_accepted": 0,
+        }
+        for i, c in enumerate(SEAT_COLORS)
+    }
+
+    tracker = CallBudgetTracker(
+        game_id=game_id,
+        max_budget_usd=max_budget_usd,
+        spent_usd_ref=spent_usd_ref,
+        calls_log_path=calls_log_path,
+    )
+
+    def add_tel(color: Color, tel: Dict[str, Any]) -> None:
+        st = stats[color]
+        st["calls"] += int(tel.get("calls", 0))
+        st["retries"] += int(tel.get("retries", 0))
+        st["truncations"] += int(tel.get("truncations", 0))
+        st["input_tokens"] += int(tel.get("input_tokens", 0))
+        st["output_tokens"] += int(tel.get("output_tokens", 0))
+        st["thinking_tokens"] += int(tel.get("thinking_tokens", 0))
+        st["latency_s"] += float(tel.get("latency_s", 0.0))
+        st["cost_usd"] += float(tel.get("cost_usd", 0.0))
+        st["list_equiv_cost_usd"] += float(tel.get("list_equiv_cost_usd", 0.0))
+        st["invalid_moves"] += int(tel.get("invalid_move", 0))
+        st["invalid_trades"] += int(tel.get("invalid_trade", 0))
+
+    trade_ledger: List[TradeRecord] = []
+    offers_this_turn = 0
+    prior_offers: set[Tuple[int, ...]] = set()
+    last_turn_signature = (game.state.num_turns, game.state.current_turn_index)
+
+    replay_entries = _load_jsonl(decision_log_path, repair_torn_tail=True) if decision_log_path else []
+    replay_cursor = 0
+    step_num = 0
+    t_game0 = time.perf_counter()
+
+    while _winning_color_turn_owner_only(game) is None and game.state.num_turns < max_turns:
+        cur_sig = (game.state.num_turns, game.state.current_turn_index)
+        if cur_sig != last_turn_signature:
+            offers_this_turn = 0
+            prior_offers.clear()
+            last_turn_signature = cur_sig
+
+        state = game.state
+        active = state.current_color()
+        seat_p = player_by_color[active]
+        prompt = state.current_prompt
+
+        # 1. Batched Discard handling
+        if prompt == ActionPrompt.DISCARD:
+            discard_count = int(state.discard_counts[state.color_to_index[active]])
+            hand = get_player_freqdeck(state, active)
+            non_zero_types = [i for i in range(5) if hand[i] > 0]
+            if len(non_zero_types) == 1:
+                arr = [0, 0, 0, 0, 0]
+                arr[non_zero_types[0]] = discard_count
+                discard_tuple = (arr[0], arr[1], arr[2], arr[3], arr[4])
+            elif replay_cursor < len(replay_entries):
+                entry = replay_entries[replay_cursor]
+                replay_cursor += 1
+                if (
+                    entry.get("event") != "discard"
+                    or entry.get("step") != step_num
+                    or entry.get("color") != active.value
+                ):
+                    raise RuntimeError(f"Decision log mismatch at step {step_num}: {entry}")
+                discard_tuple = tuple(entry["cards"])  # type: ignore[assignment]
+                add_tel(active, entry.get("telemetry", {}))
+            else:
+                step_rng = random.Random(derive_seed("v2_step", game_id, step_num))
+                discard_tuple, tel = seat_p.choose_batched_discard(
+                    game, active, discard_count, trade_ledger, step_rng, tracker, step_num
+                )
+                add_tel(active, tel)
+                _append_log(
+                    decision_log_path,
+                    {
+                        "step": step_num,
+                        "event": "discard",
+                        "turn": state.num_turns,
+                        "color": active.value,
+                        "cards": list(discard_tuple),
+                        "telemetry": tel,
+                    },
+                )
+            for res_i, cnt in enumerate(discard_tuple):
+                for _ in range(cnt):
+                    execute_game_action(Action(active, ActionType.DISCARD_RESOURCE, RESOURCES[res_i]))
+            prior_offers.clear()
+            step_num += 1
+            if verify_invariants_each_step:
+                verify_game_invariants(game)
+            continue
+
+        # 2. Normal action (or domestic trade offer during PLAY_TURN)
+        can_trade = enable_trading and can_offer_domestic_trade(
+            game, offers_this_turn=offers_this_turn, max_offers_per_turn=max_offers_per_turn
+        )
+        ordered_actions = shuffled_actions_for_position(
+            game.playable_actions,
+            game_seed=board_seed,
+            action_index=len(state.action_records),
+            order_variant=0,
+        )
+
+        # Forced single move when trading is NOT possible -> execute with 0 LLM calls.
+        if len(ordered_actions) == 1 and not can_trade:
+            execute_game_action(ordered_actions[0])
+            step_num += 1
+            if verify_invariants_each_step:
+                verify_game_invariants(game)
+            continue
+
+        offer: Optional[TradeOffer] = None
+
+        if replay_cursor < len(replay_entries):
+            entry = replay_entries[replay_cursor]
+            if entry.get("step") != step_num or entry.get("color") != active.value:
+                raise RuntimeError(
+                    f"Decision log mismatch at step {step_num} (expected color {active.value}): {entry}"
+                )
+            ev = entry.get("event")
+            if ev == "move":
+                replay_cursor += 1
+                chosen_action = deserialize_action(entry["action"])
+                add_tel(active, entry.get("telemetry", {}))
+                execute_game_action(chosen_action)
+                if chosen_action.action_type != ActionType.END_TURN:
+                    prior_offers.clear()
+                step_num += 1
+                if verify_invariants_each_step:
+                    verify_game_invariants(game)
+                continue
+            elif ev == "trade_offer":
+                replay_cursor += 1
+                offer = TradeOffer(
+                    offerer=active,
+                    give=tuple(entry["give"]),  # type: ignore[arg-type]
+                    ask=tuple(entry["ask"]),  # type: ignore[arg-type]
+                )
+                add_tel(active, entry.get("telemetry", {}))
+            else:
+                raise RuntimeError(f"Unexpected decision log event at step {step_num}: {entry}")
+        else:
+            step_rng = random.Random(derive_seed("v2_step", game_id, step_num))
+            kind, payload_obj, tel = seat_p.choose_turn(
+                game=game,
+                color=active,
+                ordered_actions=ordered_actions,
+                can_trade=can_trade,
+                offers_this_turn=offers_this_turn,
+                max_offers_per_turn=max_offers_per_turn,
+                max_cards_per_side=max_cards_per_side,
+                prior_offers=prior_offers,
+                trade_ledger=trade_ledger,
+                rng=step_rng,
+                tracker=tracker,
+                step_num=step_num,
+            )
+            add_tel(active, tel)
+
+            if kind == "move":
+                chosen_action = payload_obj
+                execute_game_action(chosen_action)
+                if chosen_action.action_type != ActionType.END_TURN:
+                    prior_offers.clear()
+                _append_log(
+                    decision_log_path,
+                    {
+                        "step": step_num,
+                        "event": "move",
+                        "turn": state.num_turns,
+                        "color": active.value,
+                        "action": serialize_action(chosen_action),
+                        "telemetry": tel,
+                    },
+                )
+                step_num += 1
+                if verify_invariants_each_step:
+                    verify_game_invariants(game)
+                continue
+
+            # Central offer validation for BOTH bots and LLMs before starting TradeSession.
+            offer = payload_obj
+            assert offer is not None
+            ok, reason = validate_trade_offer(
+                game,
+                active,
+                offer.give,
+                offer.ask,
+                offers_this_turn=offers_this_turn,
+                max_offers_per_turn=max_offers_per_turn,
+                max_cards_per_side=max_cards_per_side,
+                prior_offers_since_hand_change=prior_offers,
+            )
+            if not ok:
+                raise RuntimeError(
+                    f"Illegal trade offer proposed by {seat_p.label} ({active.value}): {reason}"
+                )
+            _append_log(
+                decision_log_path,
+                {
+                    "step": step_num,
+                    "event": "trade_offer",
+                    "turn": state.num_turns,
+                    "color": active.value,
+                    "give": list(offer.give),
+                    "ask": list(offer.ask),
+                    "telemetry": tel,
+                },
+            )
+
+        # Shared TradeSession resolution (handles both live AND mid-session resumed trades!)
+        assert offer is not None
+        offers_this_turn += 1
+        prior_offers.add(offer.as_10_tuple())
+        stats[active]["offers_made"] += 1
+
+        opponents = [c for c in SEAT_COLORS if c != active]
+        affordable_opps = [opp for opp in opponents if responder_can_afford(game, opp, offer.ask)]
+
+        # 2a. Consume any already-logged `trade_response` entries for this step.
+        logged_resp: Dict[Color, Dict[str, Any]] = {}
+        while (
+            replay_cursor < len(replay_entries)
+            and replay_entries[replay_cursor].get("event") == "trade_response"
+            and replay_entries[replay_cursor].get("step") == step_num
+        ):
+            r_entry = replay_entries[replay_cursor]
+            replay_cursor += 1
+            if r_entry.get("color") != active.value:
+                raise RuntimeError(f"Trade response log mismatch at step {step_num}: {r_entry}")
+            rc = COLOR_BY_VALUE[r_entry["responder"]]
+            logged_resp[rc] = r_entry
+
+        # 2b. Query only remaining affordable responders not yet logged; collect ALL finished futures!
+        to_poll = [opp for opp in affordable_opps if opp not in logged_resp]
+        if to_poll:
+            any_llm_resp = any(player_by_color[c].is_llm for c in to_poll)
+            if any_llm_resp and len(to_poll) > 1:
+                def _poll_one(c: Color) -> Tuple[str, Dict[str, Any]]:
+                    r_rng = random.Random(derive_seed("v2_resp", game_id, step_num, c.value))
+                    return player_by_color[c].choose_trade_response(
+                        game, c, offer, trade_ledger, r_rng, tracker, step_num
+                    )
+
+                with ThreadPoolExecutor(max_workers=len(to_poll)) as ex:
+                    futs = {c: ex.submit(_poll_one, c) for c in to_poll}
+                    wait_futures(list(futs.values()))
+                    first_exc: Optional[BaseException] = None
+                    for c in to_poll:
+                        fut = futs[c]
+                        exc = fut.exception()
+                        if exc is not None:
+                            if first_exc is None:
+                                first_exc = exc
+                            continue
+                        dec, r_tel = fut.result()
+                        r_entry = {
+                            "step": step_num,
+                            "event": "trade_response",
+                            "turn": state.num_turns,
+                            "color": active.value,
+                            "responder": c.value,
+                            "decision": dec,
+                            "auto_rejected": False,
+                            "telemetry": r_tel,
+                        }
+                        _append_log(decision_log_path, r_entry)
+                        logged_resp[c] = r_entry
+                    if first_exc is not None:
+                        raise first_exc
+            else:
+                for c in to_poll:
+                    r_rng = random.Random(derive_seed("v2_resp", game_id, step_num, c.value))
+                    dec, r_tel = player_by_color[c].choose_trade_response(
+                        game, c, offer, trade_ledger, r_rng, tracker, step_num
+                    )
+                    r_entry = {
+                        "step": step_num,
+                        "event": "trade_response",
+                        "turn": state.num_turns,
+                        "color": active.value,
+                        "responder": c.value,
+                        "decision": dec,
+                        "auto_rejected": False,
+                        "telemetry": r_tel,
+                    }
+                    _append_log(decision_log_path, r_entry)
+                    logged_resp[c] = r_entry
+
+        responses: List[TradeResponse] = []
+        for opp in opponents:
+            if opp in logged_resp:
+                r_entry = logged_resp[opp]
+                dec = str(r_entry["decision"])
+                add_tel(opp, r_entry.get("telemetry", {}))
+                stats[opp]["responses_asked"] += 1
+                if dec == "accept":
+                    stats[opp]["responses_accepted"] += 1
+                responses.append(TradeResponse(responder=opp, decision=dec, auto_rejected=False))
+            else:
+                responses.append(TradeResponse(responder=opp, decision="reject", auto_rejected=True))
+
+        # 2c. Confirm or cancel if at least one opponent accepted.
+        acceptors = [r.responder for r in responses if r.decision == "accept"]
+        partner: Optional[Color] = None
+        if not acceptors:
+            t_status = "rejected_all"
+        else:
+            stats[active]["offers_accepted_by_any"] += 1
+            if (
+                replay_cursor < len(replay_entries)
+                and replay_entries[replay_cursor].get("event") == "trade_confirm"
+                and replay_entries[replay_cursor].get("step") == step_num
+            ):
+                c_entry = replay_entries[replay_cursor]
+                replay_cursor += 1
+                if c_entry.get("color") != active.value:
+                    raise RuntimeError(f"Trade confirm log mismatch at step {step_num}: {c_entry}")
+                add_tel(active, c_entry.get("telemetry", {}))
+                p_name = c_entry.get("partner")
+                partner = COLOR_BY_VALUE[p_name] if p_name else None
+                t_status = str(c_entry.get("status", "completed" if partner else "cancelled"))
+            else:
+                c_rng = random.Random(derive_seed("v2_confirm", game_id, step_num))
+                partner, confirm_tel = seat_p.choose_trade_confirm(
+                    game, active, offer, acceptors, trade_ledger, c_rng, tracker, step_num
+                )
+                add_tel(active, confirm_tel)
+                t_status = "completed" if partner is not None else "cancelled"
+                _append_log(
+                    decision_log_path,
+                    {
+                        "step": step_num,
+                        "event": "trade_confirm",
+                        "turn": state.num_turns,
+                        "color": active.value,
+                        "partner": partner.value if partner is not None else None,
+                        "status": t_status,
+                        "telemetry": confirm_tel,
+                    },
+                )
+
+            if partner is not None:
+                commit_domestic_trade(game, offer, partner)
+                stats[active]["trades_confirmed_as_offerer"] += 1
+                stats[partner]["trades_confirmed_as_partner"] += 1
+                prior_offers.clear()
+
+        trade_ledger.append(
+            TradeRecord(
+                turn=state.num_turns,
+                offer=offer,
+                responses=responses,
+                partner=partner,
+                status=t_status,
+            )
+        )
+        step_num += 1
+        if verify_invariants_each_step:
+            verify_game_invariants(game)
+
+    verify_game_invariants(game)
+    winner = _winning_color_turn_owner_only(game)
+    placements, vps = _rank_players_final(game, winner)
+    elapsed_s = time.perf_counter() - t_game0
+
+    seat_results: List[Dict[str, Any]] = []
+    for c in SEAT_COLORS:
+        row = dict(stats[c])
+        row["won"] = 1 if (winner is not None and c == winner) else 0
+        row["final_vp"] = vps[c]
+        row["placement"] = placements[c]
+        row["latency_s"] = round(row["latency_s"], 3)
+        row["cost_usd"] = round(row["cost_usd"], 6)
+        row["list_equiv_cost_usd"] = round(row["list_equiv_cost_usd"], 6)
+        seat_results.append(row)
+
+    return {
+        "game_id": game_id,
+        "board_seed": board_seed,
+        "enable_trading": enable_trading,
+        "turns": int(game.state.num_turns),
+        "truncated_at_max_turns": winner is None,
+        "winner_color": winner.value if winner is not None else None,
+        "winner_agent": player_by_color[winner].label if winner is not None else None,
+        "total_trades_offered": len(trade_ledger),
+        "total_trades_completed": sum(1 for t in trade_ledger if t.status == "completed"),
+        "elapsed_s": round(elapsed_s, 3),
+        "total_cost_usd": round(sum(r["cost_usd"] for r in seat_results), 6),
+        "seats": seat_results,
+        "trade_ledger": [t.to_dict() for t in trade_ledger],
+        "final_snapshot": GameSnapshot.from_game(game).to_dict(),
+    }
+
+
+def summarize_arena_blocks(games: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregate completed Williams-square blocks into per-agent block-level metrics.
+
+    Requires rotations {0, 1, 2, 3} for a complete block. Excludes incomplete blocks from
+    headline standings, while still reporting overall completed-game totals for paused runs.
+    """
+    by_block: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    for g in games:
+        by_block[int(g.get("block_index", 0))].append(g)
+
+    def _is_complete_block(gs: List[Dict[str, Any]]) -> bool:
+        if len(gs) != 4:
+            return False
+        rots = {int(g.get("rotation_index", -1)) for g in gs}
+        return rots == {0, 1, 2, 3}
+
+    complete_blocks = sorted(b for b, gs in by_block.items() if _is_complete_block(gs))
+    incomplete_blocks = sorted(b for b, gs in by_block.items() if not _is_complete_block(gs))
+    complete_games = [g for b in complete_blocks for g in by_block[b]]
+
+    agent_rows: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    block_win_shares: Dict[str, List[float]] = defaultdict(list)
+    block_vp_means: Dict[str, List[float]] = defaultdict(list)
+    block_place_means: Dict[str, List[float]] = defaultdict(list)
+
+    for b in complete_blocks:
+        b_wins: Dict[str, int] = defaultdict(int)
+        b_vps: Dict[str, List[float]] = defaultdict(list)
+        b_places: Dict[str, List[float]] = defaultdict(list)
+        b_agents: set[str] = set()
+        for g in by_block[b]:
+            for s in g["seats"]:
+                name = s["agent"]
+                agent_rows[name].append(s)
+                b_agents.add(name)
+                b_wins[name] += int(s["won"])
+                b_vps[name].append(float(s["final_vp"]))
+                b_places[name].append(float(s["placement"]))
+        for name in b_agents:
+            block_win_shares[name].append(b_wins[name] / 4.0)
+            block_vp_means[name].append(sum(b_vps[name]) / len(b_vps[name]))
+            block_place_means[name].append(sum(b_places[name]) / len(b_places[name]))
+
+    def _mean_se(xs: Sequence[float]) -> Tuple[float, Optional[float]]:
+        n = len(xs)
+        if n == 0:
+            return (0.0, None)
+        m = sum(xs) / n
+        if n < 2:
+            return (m, None)
+        v = sum((x - m) ** 2 for x in xs) / (n - 1)
+        return (m, math.sqrt(v / n))
+
+    standings: List[Dict[str, Any]] = []
+    for name, rows in agent_rows.items():
+        n = len(rows)
+        ws_mean, ws_se = _mean_se(block_win_shares[name])
+        vp_mean, vp_se = _mean_se(block_vp_means[name])
+        pl_mean, pl_se = _mean_se(block_place_means[name])
+        offers = sum(int(r["offers_made"]) for r in rows)
+        acc_any = sum(int(r["offers_accepted_by_any"]) for r in rows)
+        conf_off = sum(int(r["trades_confirmed_as_offerer"]) for r in rows)
+        conf_part = sum(int(r["trades_confirmed_as_partner"]) for r in rows)
+        standings.append(
+            {
+                "agent": name,
+                "games": n,
+                "wins": sum(int(r["won"]) for r in rows),
+                "win_rate": round(ws_mean, 4),
+                "block_se_win_rate": round(ws_se, 4) if ws_se is not None else None,
+                "mean_vp": round(vp_mean, 3),
+                "block_se_vp": round(vp_se, 3) if vp_se is not None else None,
+                "mean_placement": round(pl_mean, 3),
+                "block_se_placement": round(pl_se, 3) if pl_se is not None else None,
+                "offers_per_game": round(offers / max(1, n), 2),
+                "offer_accept_rate": round(acc_any / offers, 4) if offers else 0.0,
+                "trades_as_offerer_per_game": round(conf_off / max(1, n), 2),
+                "trades_as_partner_per_game": round(conf_part / max(1, n), 2),
+                "calls_per_game": round(sum(int(r["calls"]) for r in rows) / max(1, n), 1),
+                "retries": sum(int(r.get("retries", 0)) for r in rows),
+                "truncations": sum(int(r.get("truncations", 0)) for r in rows),
+                "invalid_moves": sum(int(r["invalid_moves"]) for r in rows),
+                "invalid_trades": sum(int(r["invalid_trades"]) for r in rows),
+                "total_cost_usd": round(sum(float(r["cost_usd"]) for r in rows), 4),
+                "total_list_equiv_cost_usd": round(
+                    sum(float(r["list_equiv_cost_usd"]) for r in rows), 4
+                ),
+            }
+        )
+    standings.sort(key=lambda r: (-r["win_rate"], r["mean_placement"], -r["mean_vp"]))
+
+    all_seats = [s for g in games for s in g.get("seats", [])]
+    return {
+        "complete_blocks": len(complete_blocks),
+        "incomplete_blocks": incomplete_blocks,
+        "complete_games": len(complete_games),
+        "all_completed_games": len(games),
+        "mean_turns": round(
+            sum(int(g["turns"]) for g in complete_games) / max(1, len(complete_games)), 1
+        )
+        if complete_games
+        else 0.0,
+        "truncated_games": sum(1 for g in games if g.get("truncated_at_max_turns")),
+        "mean_trades_offered_per_game": round(
+            sum(int(g["total_trades_offered"]) for g in complete_games) / max(1, len(complete_games)), 2
+        )
+        if complete_games
+        else 0.0,
+        "mean_trades_completed_per_game": round(
+            sum(int(g["total_trades_completed"]) for g in complete_games) / max(1, len(complete_games)), 2
+        )
+        if complete_games
+        else 0.0,
+        "total_invalid_moves": sum(int(s.get("invalid_moves", 0)) for s in all_seats),
+        "total_invalid_trades": sum(int(s.get("invalid_trades", 0)) for s in all_seats),
+        "total_truncations": sum(int(s.get("truncations", 0)) for s in all_seats),
+        "total_cost_usd": round(sum(float(g["total_cost_usd"]) for g in games), 4),
+        "standings": standings,
+    }
+
+
+def _manifest_config_hash(cfg: Dict[str, Any]) -> str:
+    canonical = json.dumps(cfg, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def run_williams_arena(
+    agent_specs: Sequence[str],  # length 4
+    num_blocks: int = 1,
+    start_seed: int = 5000,
+    enable_trading: bool = True,
+    max_offers_per_turn: int = MAX_OFFERS_PER_TURN_DEFAULT,
+    max_cards_per_side: int = MAX_CARDS_PER_SIDE_DEFAULT,
+    max_turns: int = 250,
+    max_tokens: int = 4096,
+    effort: Optional[str] = None,
+    free_tier: bool = False,
+    min_interval_s: float = 0.0,
+    allow_unpriced: bool = False,
+    bot_propose_margin: float = BOT_PROPOSE_MARGIN_DEFAULT,
+    max_budget_usd: Optional[float] = 50.0,
+    out_dir: Optional[Path] = None,
+    verify_invariants_each_step: bool = False,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """Run `num_blocks` Williams-square 4-game matched blocks with manifest protection and full resume."""
+    if len(agent_specs) != 4:
+        raise ValueError("Williams arena requires exactly 4 agent specs")
+
+    # Manifest config (excludes `num_blocks` and transport pacing `min_interval_s` so runs can
+    # extend blocks or slow down after rate limits without changing gameplay semantics).
+    manifest_cfg = {
+        "agent_specs": list(agent_specs),
+        "start_seed": int(start_seed),
+        "enable_trading": bool(enable_trading),
+        "max_offers_per_turn": int(max_offers_per_turn),
+        "max_cards_per_side": int(max_cards_per_side),
+        "max_turns": int(max_turns),
+        "max_tokens": int(max_tokens),
+        "effort": effort,
+        "free_tier": bool(free_tier),
+        "bot_propose_margin": float(bot_propose_margin),
+        "prompt_version": V2_PROMPT_VERSION,
+    }
+    config_hash = _manifest_config_hash(manifest_cfg)
+
+    # Validate & construct seats BEFORE touching or claiming `out_dir`.
+    counts: Dict[str, int] = defaultdict(int)
+    totals: Dict[str, int] = defaultdict(int)
+    for sp in agent_specs:
+        totals[sp] += 1
+    base_players: List[SeatPlayer] = []
+    for sp in agent_specs:
+        counts[sp] += 1
+        label = f"{sp}#{counts[sp]}" if totals[sp] > 1 else sp
+        base_players.append(
+            build_seat_player(
+                sp,
+                seat_label=label,
+                enable_trading=enable_trading,
+                max_offers_per_turn=max_offers_per_turn,
+                max_cards_per_side=max_cards_per_side,
+                max_tokens=max_tokens,
+                effort=effort,
+                free_tier=free_tier,
+                min_interval_s=min_interval_s,
+                allow_unpriced=allow_unpriced,
+                bot_propose_margin=bot_propose_margin,
+            )
+        )
+
+    manifest_path = (Path(out_dir) / "manifest.json") if out_dir else None
+    games_jsonl = (Path(out_dir) / "games.jsonl") if out_dir else None
+    calls_jsonl = (Path(out_dir) / "calls.jsonl") if out_dir else None
+    decisions_dir = (Path(out_dir) / "decisions") if out_dir else None
+
+    if out_dir:
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        assert manifest_path is not None
+        has_decision_logs = bool(
+            decisions_dir and decisions_dir.exists() and any(decisions_dir.glob("*.jsonl"))
+        )
+        if manifest_path.exists():
+            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if existing.get("config_hash") != config_hash:
+                raise ValueError(
+                    f"Output directory {out_dir} belongs to a different arena config "
+                    f"(existing hash {existing.get('config_hash')}, requested {config_hash}). "
+                    f"Use a fresh --out directory to avoid mixing runs."
+                )
+        elif (
+            (games_jsonl and games_jsonl.exists())
+            or (calls_jsonl and calls_jsonl.exists())
+            or has_decision_logs
+        ):
+            raise ValueError(
+                f"Output directory {out_dir} contains existing run files without manifest.json. "
+                f"Use a fresh --out directory."
+            )
+        else:
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "2.0",
+                        "prompt_version": V2_PROMPT_VERSION,
+                        "config_hash": config_hash,
+                        "config": manifest_cfg,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+    if decisions_dir:
+        decisions_dir.mkdir(parents=True, exist_ok=True)
+
+    completed_by_id: Dict[str, Dict[str, Any]] = {}
+    if games_jsonl and games_jsonl.exists():
+        for g in _load_jsonl(games_jsonl, repair_torn_tail=True):
+            completed_by_id[g["game_id"]] = g
+
+    # Seed budget tracker from `calls.jsonl` (includes completed games, partial games, and failed retries!).
+    prior_calls = _load_jsonl(calls_jsonl, repair_torn_tail=True) if calls_jsonl else []
+    spent_usd_ref = [sum(float(c.get("cost_usd", 0.0)) for c in prior_calls)]
+
+    # Build exact list of requested game IDs for this run.
+    requested_schedule: List[Tuple[int, int, int, Tuple[int, int, int, int], str]] = []
+    for b_idx in range(num_blocks):
+        board_seed = start_seed + b_idx
+        square = WILLIAMS_SQUARES[b_idx % len(WILLIAMS_SQUARES)]
+        for rot_idx, perm in enumerate(square):
+            game_id = f"b{b_idx:03d}_r{rot_idx}_s{board_seed}_{'trade' if enable_trading else 'notrade'}"
+            requested_schedule.append((b_idx, rot_idx, board_seed, perm, game_id))
+    target_game_ids = [item[4] for item in requested_schedule]
+
+    paused_reason = ""
+    total_target = len(requested_schedule)
+
+    for b_idx, rot_idx, board_seed, perm, game_id in requested_schedule:
+        if game_id in completed_by_id:
+            continue
+        seated = [base_players[p_i] for p_i in perm]
+        dlog = (decisions_dir / f"{game_id}.jsonl") if decisions_dir else None
+        try:
+            g_res = play_arena_game(
+                game_id=game_id,
+                board_seed=board_seed,
+                seat_players=seated,
+                enable_trading=enable_trading,
+                max_offers_per_turn=max_offers_per_turn,
+                max_cards_per_side=max_cards_per_side,
+                max_turns=max_turns,
+                decision_log_path=dlog,
+                calls_log_path=calls_jsonl,
+                max_budget_usd=max_budget_usd,
+                spent_usd_ref=spent_usd_ref,
+                verify_invariants_each_step=verify_invariants_each_step,
+            )
+        except (QuotaExhaustedError, BudgetCapExceededError, ArenaAPIError) as stop_exc:
+            paused_reason = f"{type(stop_exc).__name__}: {stop_exc}"
+            if progress_cb:
+                progress_cb(
+                    f"Paused cleanly mid-block at {game_id} (decision & call logs saved for exact resume): {paused_reason}"
+                )
+            break
+        g_res["block_index"] = b_idx
+        g_res["rotation_index"] = rot_idx
+        completed_by_id[game_id] = g_res
+        _append_log(games_jsonl, g_res)
+        if progress_cb:
+            done_cnt = sum(1 for gid in target_game_ids if gid in completed_by_id)
+            progress_cb(
+                f"[{done_cnt}/{total_target}] {game_id}: winner={g_res['winner_agent']} "
+                f"({g_res['winner_color']}) turns={g_res['turns']} "
+                f"trades={g_res['total_trades_completed']}/{g_res['total_trades_offered']} "
+                f"cost=${g_res['total_cost_usd']:.4f}"
+            )
+
+    # Summarize ONLY the games requested by this run.
+    ordered_games = [completed_by_id[gid] for gid in target_game_ids if gid in completed_by_id]
+    summary = summarize_arena_blocks(ordered_games)
+
+    # Include real call-ledger spend (covers retries & partial games) and partial-game count.
+    all_calls = _load_jsonl(calls_jsonl, repair_torn_tail=True) if calls_jsonl else []
+    target_set = set(target_game_ids)
+    run_calls = [c for c in all_calls if c.get("game_id") in target_set]
+    partial_games = 0
+    if decisions_dir and decisions_dir.exists():
+        for gid in target_game_ids:
+            if gid not in completed_by_id and (decisions_dir / f"{gid}.jsonl").exists():
+                partial_games += 1
+
+    summary["enable_trading"] = enable_trading
+    summary["config_hash"] = config_hash
+    summary["paused_reason"] = paused_reason
+    summary["partial_games_in_progress"] = partial_games
+    summary["all_calls_count"] = len(run_calls)
+    summary["all_calls_cost_usd"] = round(
+        sum(float(c.get("cost_usd", 0.0)) for c in run_calls), 6
+    ) if run_calls else summary["total_cost_usd"]
+    summary["all_calls_list_equiv_cost_usd"] = round(
+        sum(float(c.get("list_equiv_cost_usd", 0.0)) for c in run_calls), 6
+    )
+    summary["all_calls_truncations"] = sum(1 for c in run_calls if c.get("truncated"))
+    summary["complete"] = (len(ordered_games) == total_target) and not paused_reason
+
+    report = {
+        "schema_version": "2.0",
+        "prompt_version": V2_PROMPT_VERSION,
+        "config_hash": config_hash,
+        "config": {**manifest_cfg, "min_interval_s": float(min_interval_s), "num_blocks": num_blocks},
+        "summary": summary,
+        "games": [
+            {k: v for k, v in g.items() if k != "final_snapshot"} for g in ordered_games
+        ],
+    }
+    if out_dir:
+        (Path(out_dir) / "summary.json").write_text(
+            json.dumps(report, indent=2), encoding="utf-8", newline="\n"
+        )
+    return report

@@ -385,6 +385,117 @@ def validate_policy_cmd(
         p.write_text(json.dumps(summary, indent=2), encoding="utf-8", newline="\n")
 
 
+@main.command("arena")
+@click.option(
+    "--seats",
+    required=True,
+    help="Comma-separated list of 4 agent specs (e.g. trade_value_fn,trade_value_fn,value_fn,random).",
+)
+@click.option("--blocks", default=1, type=int, help="Number of 4-game Williams-square blocks.")
+@click.option("--start-seed", default=5000, type=int, help="Starting board seed.")
+@click.option("--trading/--no-trading", default=True, help="Enable or disable domestic player trading.")
+@click.option("--max-offers", default=2, type=int, help="Max domestic trade offers per turn.")
+@click.option("--max-cards", default=4, type=int, help="Max cards per side in a domestic trade.")
+@click.option("--max-turns", default=250, type=int, help="Turn safety cap per game.")
+@click.option("--max-tokens", default=4096, type=int, help="Max output tokens per LLM call.")
+@click.option("--effort", default=None, type=str, help="Optional reasoning effort (non-Gemini providers).")
+@click.option("--free-tier", is_flag=True)
+@click.option("--min-interval-s", default=0.0, type=float, help="Minimum seconds between Gemini calls.")
+@click.option("--allow-unpriced", is_flag=True)
+@click.option(
+    "--bot-propose-margin",
+    default=15.0,
+    type=float,
+    help="Minimum heuristic delta for trade_value_fn to propose a trade.",
+)
+@click.option("--max-budget-usd", default=50.0, type=float, help="Pre-call worst-case USD budget cap.")
+@click.option(
+    "--out",
+    "out_dir",
+    default="results/v2_arena",
+    type=click.Path(),
+    help="Output directory (manifest-checked; supports exact mid-game resume).",
+)
+def arena_cmd(
+    seats: str,
+    blocks: int,
+    start_seed: int,
+    trading: bool,
+    max_offers: int,
+    max_cards: int,
+    max_turns: int,
+    max_tokens: int,
+    effort: Optional[str],
+    free_tier: bool,
+    min_interval_s: float,
+    allow_unpriced: bool,
+    bot_propose_margin: float,
+    max_budget_usd: float,
+    out_dir: str,
+) -> None:
+    """Run CatanEval v2 4-player Williams-square arena blocks with domestic trading."""
+    from .arena import run_williams_arena
+
+    specs = [s.strip() for s in seats.split(",") if s.strip()]
+    if len(specs) != 4:
+        raise click.BadParameter("--seats must contain exactly 4 comma-separated agent specs")
+
+    report = run_williams_arena(
+        agent_specs=specs,
+        num_blocks=blocks,
+        start_seed=start_seed,
+        enable_trading=trading,
+        max_offers_per_turn=max_offers,
+        max_cards_per_side=max_cards,
+        max_turns=max_turns,
+        max_tokens=max_tokens,
+        effort=effort,
+        free_tier=free_tier,
+        min_interval_s=min_interval_s,
+        allow_unpriced=allow_unpriced,
+        bot_propose_margin=bot_propose_margin,
+        max_budget_usd=max_budget_usd,
+        out_dir=Path(out_dir),
+        progress_cb=lambda msg: console.print(msg),
+    )
+    s = report["summary"]
+    tag = "" if s["complete"] else f" [PAUSED: {s.get('paused_reason', 'incomplete')}]"
+    table = Table(
+        title=(
+            f"CatanEval v2 Arena ({s['complete_blocks']} complete blocks / "
+            f"{s['complete_games']} games, trading={trading}){tag}"
+        )
+    )
+    table.add_column("Agent")
+    table.add_column("Win %", justify="right")
+    table.add_column("Mean VP", justify="right")
+    table.add_column("Mean Place", justify="right")
+    table.add_column("Offers/G", justify="right")
+    table.add_column("Trades O/P", justify="right")
+    table.add_column("Calls/G", justify="right")
+    table.add_column("Cost $", justify="right")
+    for row in s["standings"]:
+        se_w = row["block_se_win_rate"]
+        win_str = f"{row['win_rate']*100:.1f}% ± {se_w*100:.1f}%" if se_w is not None else f"{row['win_rate']*100:.1f}% (n/a)"
+        table.add_row(
+            row["agent"],
+            win_str,
+            f"{row['mean_vp']:.2f}",
+            f"{row['mean_placement']:.2f}",
+            f"{row['offers_per_game']:.1f}",
+            f"{row['trades_as_offerer_per_game']:.1f}/{row['trades_as_partner_per_game']:.1f}",
+            f"{row['calls_per_game']:.1f}",
+            f"${row['total_cost_usd']:.3f}",
+        )
+    console.print(table)
+    console.print(
+        f"Summary: completed_games={s['all_completed_games']}, partial_in_progress={s['partial_games_in_progress']}, "
+        f"truncated={s['truncated_games']}, invalid_moves={s['total_invalid_moves']}, "
+        f"invalid_trades={s['total_invalid_trades']}, truncations={s['all_calls_truncations']}, "
+        f"total_spend=${s['all_calls_cost_usd']:.4f} (list_equiv=${s['all_calls_list_equiv_cost_usd']:.4f})"
+    )
+
+
 @main.command("inspect")
 @click.option("--exam", "exam_path", required=True, type=click.Path(exists=True))
 @click.option("--index", default=0, type=int, help="0-based position index.")
