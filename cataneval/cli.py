@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -14,11 +15,15 @@ from catanatron.game import Game
 
 from .agents import create_agent
 from .dataset import build_exam, load_exam
-from .evaluate import evaluate_exam
+from .evaluate import compare_reports, evaluate_exam
 from .render import render_position
 from .replay import check_hash_seed, make_default_players
 
 console = Console()
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "_", text).strip("_")
 
 
 @click.group()
@@ -30,7 +35,8 @@ def main() -> None:
 @click.option("--seed", default=3, type=int, help="Game seed.")
 @click.option("--min-turns", default=35, type=int, help="Advance until at least this many turns.")
 @click.option("--min-moves", default=5, type=int, help="Require at least this many legal moves.")
-def render_sample(seed: int, min_turns: int, min_moves: int) -> None:
+@click.option("--order-variant", default=0, type=int, help="Deterministic move-shuffle variant (0 or 1).")
+def render_sample(seed: int, min_turns: int, min_moves: int, order_variant: int) -> None:
     """Render a sample mid-game position as seen by an LLM."""
     if not check_hash_seed():
         console.print("[yellow]Warning: PYTHONHASHSEED=0 is not set; game may not be reproducible.[/yellow]")
@@ -40,17 +46,33 @@ def render_sample(seed: int, min_turns: int, min_moves: int) -> None:
         and (game.state.num_turns < min_turns or len(game.playable_actions) < min_moves)
     ):
         game.play_tick()
-    text, _ = render_position(game)
+    text, _ = render_position(game, shuffle_moves=True, order_variant=order_variant)
     click.echo(text)
 
 
 @main.command("build-exam")
 @click.option("--positions", default=300, type=int, help="Total number of exam positions.")
-@click.option("--playouts", default=48, type=int, help="Paired playouts per legal move.")
-@click.option("--min-spread", default=0.08, type=float, help="Minimum best-minus-worst win-prob spread.")
+@click.option("--screen-playouts", default=16, type=int, help="Stage 1 screening playouts per move.")
+@click.option("--confirm-playouts", default=32, type=int, help="Stage 2 confirmation playouts per move.")
+@click.option("--final-playouts", default=128, type=int, help="Stage 3 fresh-seed final playouts per move.")
+@click.option("--screen-alpha", default=0.25, type=float, help="Stage 1 permutation p-value threshold.")
+@click.option("--confirm-alpha", default=0.05, type=float, help="Stage 2 combined permutation p-value threshold.")
+@click.option(
+    "--min-cf-random-loss",
+    default=0.03,
+    type=float,
+    help="Minimum cross-fit random loss (effect size) to accept in Stage 2.",
+)
 @click.option("--start-seed", default=1000, type=int, help="Starting game seed.")
 @click.option("--workers", default=None, type=int, help="Parallel worker processes.")
 @click.option("--out", "out_path", default="data/exam_v1.json", type=click.Path(), help="Output exam JSON.")
+@click.option(
+    "--prompts-out",
+    "prompts_out",
+    default=None,
+    type=click.Path(),
+    help="Optional public prompts-only JSON path (strips hidden snapshots & scores).",
+)
 @click.option(
     "--checkpoint",
     "checkpoint_path",
@@ -61,24 +83,34 @@ def render_sample(seed: int, min_turns: int, min_moves: int) -> None:
 @click.option("--allow-unseeded-hash", is_flag=True, help="Allow running without PYTHONHASHSEED=0.")
 def build_exam_cmd(
     positions: int,
-    playouts: int,
-    min_spread: float,
+    screen_playouts: int,
+    confirm_playouts: int,
+    final_playouts: int,
+    screen_alpha: float,
+    confirm_alpha: float,
+    min_cf_random_loss: float,
     start_seed: int,
     workers: Optional[int],
     out_path: str,
+    prompts_out: Optional[str],
     checkpoint_path: Optional[str],
     allow_unseeded_hash: bool,
 ) -> None:
-    """Build (or resume) a stratified CatanEval v1 exam dataset."""
+    """Build (or resume) a stratified CatanEval v1 exam dataset via three-stage selection."""
     out = Path(out_path)
     ckpt = Path(checkpoint_path) if checkpoint_path else out.with_suffix(".jsonl")
     exam = build_exam(
         num_positions=positions,
-        num_playouts=playouts,
-        min_spread=min_spread,
+        screen_playouts=screen_playouts,
+        confirm_playouts=confirm_playouts,
+        final_playouts=final_playouts,
+        screen_alpha=screen_alpha,
+        confirm_alpha=confirm_alpha,
+        min_crossfit_random_loss=min_cf_random_loss,
         start_seed=start_seed,
         max_workers=workers,
         out_path=out,
+        prompts_only_path=Path(prompts_out) if prompts_out else None,
         checkpoint_path=ckpt,
         strict_hash_seed=not allow_unseeded_hash,
         progress_cb=lambda msg: console.print(msg),
@@ -94,66 +126,152 @@ def build_exam_cmd(
     "--agent",
     "agent_spec",
     required=True,
-    help="Agent spec (random, first_legal, value_fn, anthropic:<m>, openai:<m>, openrouter:<m>, gemini:<m>, ollama:<m>).",
+    help="Agent spec (random, first_legal, value_fn, claude-code:<m>, anthropic:<m>, openai:<m>, openrouter:<m>, gemini:<m>, ollama:<m>).",
 )
 @click.option("--limit", default=None, type=int, help="Evaluate only the first N positions.")
 @click.option("--seed", default=0, type=int, help="Random seed for stochastic baselines.")
+@click.option("--max-tokens", default=2048, type=int, help="Max output/completion tokens for LLM agents.")
+@click.option("--temperature", default=None, type=float, help="Optional sampling temperature.")
+@click.option("--effort", default=None, type=str, help="Optional reasoning effort (low/medium/high).")
+@click.option("--input-cost-per-m", default=None, type=float, help="Override input USD per 1M tokens.")
+@click.option("--output-cost-per-m", default=None, type=float, help="Override output USD per 1M tokens.")
+@click.option("--free-tier", is_flag=True, help="Free-tier mode ($0 cost; pauses cleanly on HTTP 429 quota limits).")
+@click.option("--batch-pricing", is_flag=True, help="Apply 50% OpenAI/Anthropic Batch API discount to cost estimates.")
+@click.option("--min-interval-s", default=0.0, type=float, help="Minimum seconds between API calls (for free-tier RPM).")
+@click.option("--allow-unpriced", is_flag=True, help="Allow unpriced cloud models ($0 cost tracking).")
+@click.option(
+    "--invalid-policy",
+    default="random",
+    type=click.Choice(["random", "worst"]),
+    help="Score assigned to invalid/truncated/error responses.",
+)
 @click.option("--max-budget-usd", default=50.0, type=float, help="Hard USD budget cap.")
-@click.option("--cache", "cache_path", default=None, type=click.Path(), help="Optional JSONL response cache.")
+@click.option("--cache", "cache_path", default=None, type=click.Path(), help="Raw response JSONL cache.")
+@click.option("--no-cache", is_flag=True, help="Disable default response caching.")
 @click.option("--out", "out_path", default=None, type=click.Path(), help="Output results JSON.")
 def eval_cmd(
     exam_path: str,
     agent_spec: str,
     limit: Optional[int],
     seed: int,
+    max_tokens: int,
+    temperature: Optional[float],
+    effort: Optional[str],
+    input_cost_per_m: Optional[float],
+    output_cost_per_m: Optional[float],
+    free_tier: bool,
+    batch_pricing: bool,
+    min_interval_s: float,
+    allow_unpriced: bool,
+    invalid_policy: str,
     max_budget_usd: float,
     cache_path: Optional[str],
+    no_cache: bool,
     out_path: Optional[str],
 ) -> None:
     """Evaluate a baseline or LLM agent on a CatanEval exam."""
     exam = load_exam(Path(exam_path))
-    agent = create_agent(agent_spec, seed=seed)
+    agent = create_agent(
+        agent_spec,
+        seed=seed,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        effort=effort,
+        input_cost_per_m=input_cost_per_m,
+        output_cost_per_m=output_cost_per_m,
+        allow_unpriced=allow_unpriced,
+        free_tier=free_tier,
+        batch_pricing=batch_pricing,
+        min_interval_s=min_interval_s,
+    )
+    resolved_cache: Optional[Path] = None
+    if not no_cache:
+        if cache_path:
+            resolved_cache = Path(cache_path)
+        elif ":" in agent_spec and not agent_spec.startswith("value_fn"):
+            resolved_cache = Path("results") / f"cache_{_slug(agent.name)}.jsonl"
+
     report = evaluate_exam(
         exam=exam,
         agent=agent,
         limit=limit,
+        invalid_policy=invalid_policy,
         max_budget_usd=max_budget_usd,
-        cache_path=Path(cache_path) if cache_path else None,
+        cache_path=resolved_cache,
         out_path=Path(out_path) if out_path else None,
         progress_cb=lambda msg: console.print(msg),
     )
     s = report["summary"]
-    table = Table(title=f"CatanEval Results: {s['agent']}")
+    status_tag = ""
+    if s.get("stopped_by_quota"):
+        status_tag = " [PAUSED ON QUOTA — RESUME LATER]"
+    elif not s["complete"]:
+        status_tag = " [INCOMPLETE — DO NOT RANK]"
+
+    table = Table(title=f"CatanEval Results: {s['agent']}{status_tag}")
     table.add_column("Metric")
     table.add_column("Value", justify="right")
     table.add_row("Positions", str(s["num_positions"]))
+    g_lo, g_hi = s["ci95_gain_over_random"]
     table.add_row(
-        "Mean Win-Chance Lost",
-        f"{s['mean_win_prob_loss']*100:.2f}% ± {s['se_win_prob_loss']*100:.2f}%",
+        "Gain Over Random (Primary)",
+        f"{s['mean_gain_over_random']*100:+.2f}% (95% CI [{g_lo*100:+.2f}%, {g_hi*100:+.2f}%])",
     )
-    table.add_row("Median Win-Chance Lost", f"{s['median_win_prob_loss']*100:.2f}%")
-    table.add_row("Top-1 Match Rate", f"{s['top1_rate']*100:.1f}%")
-    table.add_row("Near-Optimal (<=2%)", f"{s['near_optimal_2pct_rate']*100:.1f}%")
-    table.add_row("Blunder Rate (>=10%)", f"{s['blunder_10pct_rate']*100:.1f}%")
-    table.add_row("Invalid Move Rate", f"{s['invalid_rate']*100:.1f}%")
-    table.add_row("Estimated Cost", f"${s['total_estimated_cost_usd']:.4f}")
+    cf_lo, cf_hi = s["ci95_crossfit_loss"]
+    table.add_row(
+        "Cross-Fit Loss (Secondary)",
+        f"{s['mean_crossfit_loss']*100:.2f}% (95% CI [{cf_lo*100:.2f}%, {cf_hi*100:.2f}%])",
+    )
+    table.add_row("Statistically Tied Best", f"{s['statistically_tied_best_rate']*100:.1f}%")
+    table.add_row("Blunder Rate (>=10% cf)", f"{s['blunder_10pct_rate']*100:.1f}%")
+    table.add_row(
+        "Invalid / Trunc / Error",
+        f"{s['invalid_rate']*100:.1f}% / {s['truncated_rate']*100:.1f}% / {s['api_error_rate']*100:.1f}%",
+    )
+    table.add_row(
+        "Tokens (in/out/think)",
+        f"{s['total_input_tokens']:,} / {s['total_output_tokens']:,} / {s['total_thinking_tokens']:,}",
+    )
+    if s.get("total_list_equiv_cost_usd", 0.0) > 0:
+        table.add_row(
+            "Cost (Cash / Plan List-Equiv)",
+            f"${s['total_estimated_cost_usd']:.4f} / ${s['total_list_equiv_cost_usd']:.4f}",
+        )
+    else:
+        table.add_row("Estimated Cost", f"${s['total_estimated_cost_usd']:.4f}")
     console.print(table)
 
     phase_table = Table(title="Per-Phase Breakdown")
     phase_table.add_column("Phase")
     phase_table.add_column("N", justify="right")
-    phase_table.add_column("Mean Loss", justify="right")
-    phase_table.add_column("Top-1", justify="right")
-    phase_table.add_column("Blunder>=10%", justify="right")
+    phase_table.add_column("Gain vs Rand", justify="right")
+    phase_table.add_column("Cross-Fit Loss", justify="right")
+    phase_table.add_column("Tied Best", justify="right")
     for phase, stats in s["by_phase"].items():
         phase_table.add_row(
             phase,
             str(stats["count"]),
-            f"{stats['mean_win_prob_loss']*100:.2f}% ± {stats['se_win_prob_loss']*100:.2f}%",
-            f"{stats['top1_rate']*100:.1f}%",
-            f"{stats['blunder_10pct_rate']*100:.1f}%",
+            f"{stats['mean_gain_over_random']*100:+.2f}% ± {stats['se_gain_over_random']*100:.2f}%",
+            f"{stats['mean_crossfit_loss']*100:.2f}% ± {stats['se_crossfit_loss']*100:.2f}%",
+            f"{stats['statistically_tied_best_rate']*100:.1f}%",
         )
     console.print(phase_table)
+
+
+@main.command("compare")
+@click.argument("report_a", type=click.Path(exists=True))
+@click.argument("report_b", type=click.Path(exists=True))
+@click.option(
+    "--metric",
+    default="gain_over_random",
+    type=click.Choice(["gain_over_random", "crossfit_loss"]),
+)
+def compare_cmd(report_a: str, report_b: str, metric: str) -> None:
+    """Paired bootstrap significance comparison between two saved eval result JSONs."""
+    a = json.loads(Path(report_a).read_text(encoding="utf-8"))
+    b = json.loads(Path(report_b).read_text(encoding="utf-8"))
+    res = compare_reports(a, b, metric=metric)
+    console.print(json.dumps(res, indent=2))
 
 
 @main.command("inspect")
@@ -163,22 +281,28 @@ def inspect_cmd(exam_path: str, index: int) -> None:
     """Inspect a single exam position and its scored legal moves."""
     exam = load_exam(Path(exam_path))
     pos = exam["positions"][index]
-    console.print(f"[bold]{pos['id']}[/bold] | phase={pos['phase']} | seed={pos['seed']} | turn={pos['turn']}")
+    sc = pos["scoring"]
+    console.print(
+        f"[bold]{pos['id']}[/bold] | phase={pos['phase']} | seed={pos['seed']} | turn={pos['turn']} | "
+        f"perm_p={sc.get('spread_pvalue')} | cf_rand_loss={sc.get('crossfit_random_loss', 0)*100:.2f}%"
+    )
     click.echo(pos["prompt"])
-    table = Table(title="Scored Moves (sorted by rank)")
+    table = Table(title="Scored Moves (sorted by win prob)")
     table.add_column("#", justify="right")
     table.add_column("Rank", justify="right")
     table.add_column("Win %", justify="right")
-    table.add_column("Loss %", justify="right")
-    table.add_column("Paired SE", justify="right")
+    table.add_column("Gain vs Rand", justify="right")
+    table.add_column("CF Loss", justify="right")
+    table.add_column("Tied?", justify="center")
     table.add_column("Move")
-    for m in sorted(pos["scoring"]["moves"], key=lambda x: (-x["win_prob"], x["move_number"])):
+    for m in sorted(sc["moves"], key=lambda x: (-x["win_prob"], x["move_number"])):
         table.add_row(
             str(m["move_number"]),
             str(m["rank"]),
             f"{m['win_prob']*100:.1f}%",
-            f"{m['win_prob_loss']*100:.1f}%",
-            f"{m['paired_diff_se']*100:.1f}%",
+            f"{m.get('gain_over_random', 0)*100:+.1f}%",
+            f"{m.get('crossfit_loss', m['win_prob_loss'])*100:.1f}%",
+            "yes" if m.get("statistically_tied_best") else "no",
             m["label"],
         )
     console.print(table)

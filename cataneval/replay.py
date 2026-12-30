@@ -1,8 +1,10 @@
-"""Deterministic serialization, canonical move ordering, and exact replay for Catanatron."""
+"""Deterministic serialization, canonical/shuffled move ordering, and exact replay for Catanatron."""
 
 from __future__ import annotations
 
-import os
+import hashlib
+import random
+import sys
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -14,8 +16,6 @@ from catanatron.players import ValueFunctionPlayer
 COLOR_BY_VALUE: Dict[str, Color] = {c.value: c for c in Color}
 ACTION_TYPE_BY_VALUE: Dict[str, ActionType] = {t.value: t for t in ActionType}
 
-# Canonical display/index order for legal moves so prompts are intuitive and
-# invariant to Python set iteration order.
 ACTION_TYPE_ORDER: Dict[ActionType, int] = {
     ActionType.BUILD_CITY: 0,
     ActionType.BUILD_SETTLEMENT: 1,
@@ -39,8 +39,17 @@ ACTION_TYPE_ORDER: Dict[ActionType, int] = {
 
 
 def check_hash_seed() -> bool:
-    """Return True if PYTHONHASHSEED=0 is set in the environment."""
-    return os.environ.get("PYTHONHASHSEED") == "0"
+    """Return True if the Python interpreter is running with hash randomization disabled (PYTHONHASHSEED=0)."""
+    return sys.flags.hash_randomization == 0
+
+
+def derive_seed(*parts: Any) -> int:
+    """Deterministic 64-bit seed independent of PYTHONHASHSEED and process."""
+    h = hashlib.blake2b(digest_size=8)
+    for part in parts:
+        h.update(str(part).encode("utf-8"))
+        h.update(b"|")
+    return int.from_bytes(h.digest(), "big")
 
 
 def encode_value(value: Any) -> Any:
@@ -129,8 +138,21 @@ def canonical_action_key(action: Action) -> Tuple[int, str, str]:
 
 
 def canonical_sort_actions(actions: Sequence[Action]) -> List[Action]:
-    """Return a new list of actions in deterministic, human-friendly order."""
+    """Return actions sorted into a deterministic canonical order."""
     return sorted(actions, key=canonical_action_key)
+
+
+def shuffled_actions_for_position(
+    actions: Sequence[Action],
+    game_seed: int,
+    action_index: int,
+    order_variant: int = 0,
+) -> List[Action]:
+    """Return actions in a fixed deterministic shuffle so move index is not confounded with move type."""
+    ordered = canonical_sort_actions(actions)
+    rng = random.Random(derive_seed("move_order", game_seed, action_index, order_variant))
+    rng.shuffle(ordered)
+    return ordered
 
 
 @dataclass(frozen=True)
@@ -207,8 +229,6 @@ def replay_snapshot(
     )
     for rec in snapshot.action_records:
         act = rec.action
-        # Catanatron stores realized outcomes in Action.value for ROLL and
-        # BUY_DEVELOPMENT_CARD, while playable_actions uses value=None.
         if act.action_type in (ActionType.ROLL, ActionType.BUY_DEVELOPMENT_CARD):
             act = Action(act.color, act.action_type, None)
         game.execute(act, validate_action=validate, action_record=rec)

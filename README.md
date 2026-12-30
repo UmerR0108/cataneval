@@ -2,43 +2,57 @@
 
 **CatanEval v1** is a 300-position Settlers of Catan decision benchmark for LLMs.
 
-Instead of scoring models on noisy full games (where dice variance dominates and API cost blows up), v1 freezes 300 diverse 4-player Catan positions across opening placements, mid-game, late-game, robber moves, and discards. Every legal move in every position is scored via paired-dice (`Common Random Numbers`) `ValueFunctionPlayer` playouts to estimate its win probability. Models are evaluated on **mean win chance given up per move** (analogous to centipawn loss in chess).
+Rather than running noisy full LLM-vs-LLM games in v1 (deferred to v2 alongside player trading), v1 evaluates models on 300 high-signal 4-player Catan positions spanning opening placements, mid-game, late-game, robber moves, and discards.
 
-> **Note:** Always run with `PYTHONHASHSEED=0` so Catanatron's internal set iterations remain deterministic.
+## Methodology (v1)
+
+1. **Three-stage selection with fresh final seeds** (`dataset.py`):
+   - **Stage 1 (`screen`, 16 playouts/move):** Fast filter with independent `screen` seed namespace.
+   - **Stage 2 (`confirm`, +32 playouts/move):** Combined paired permutation test (`p <= 0.05`, correcting for all $K$ legal moves) AND minimum cross-fit random loss (`>= 3 pp`) so noise-only positions are rejected.
+   - **Stage 3 (`final`, 128 playouts/move):** Every legal move of accepted positions is scored with completely fresh `final` seeds (never filtered on), eliminating selection bias.
+2. **Tightly paired CRN + hidden-information redeals** (`scorer.py`, `fast_catan.py`):
+   - Every candidate move in rollout $r$ shares the exact same injected dice stream, steal event seeds, and determinized hidden state (opponents' resource hands, opponent unplayed dev cards, and remaining dev deck are redealt consistently with all public counts while rejecting deals where an opponent already has 10+ VP).
+   - Bot decision RNG is isolated from world event RNG so lookahead copies never perturb future dice or steals.
+   - Per-rollout outcome bitstrings are saved for exact re-analysis, paired permutation tests, and cross-fitting.
+3. **Unbiased headline metrics** (`evaluate.py`):
+   - **Primary:** `mean_gain_over_random` ($Q(\text{chosen}) - \text{mean}_m Q(m)$) — zero winner's curse, with 95% bootstrap CI.
+   - **Secondary:** `mean_crossfit_loss` — unclipped split-half cross-fit loss against the best move.
+   - **Model comparisons:** Paired bootstrap over shared positions (`cataneval compare`).
+4. **Fair prompting & strict parsing** (`render.py`, `prompts.py`):
+   - Strictly hides opponent hands, unplayed dev cards, and secret VP cards (verified by invariance fuzz tests).
+   - Preserves clockwise hex corner ring order, adds 2-road lookahead, build costs, turn flags, and snake-draft context.
+   - Shuffles legal move order deterministically per position (plus stores an alternate order to check position bias).
+   - Strict `MOVE: <n>` parser with no arbitrary trailing-integer fallback; truncation, refusals, and API errors are tracked separately.
+
+> **Always run with `PYTHONHASHSEED=0`** so Catanatron's internal set iterations stay deterministic.
 
 ## Quickstart
 
 ```bash
 cd ~/cataneval
-source .venv/bin/activate
-pip install -e . --no-build-isolation --no-deps
 
-# 1. Inspect a rendered board state + legal moves
-PYTHONHASHSEED=0 cataneval render-sample --seed 3
+# 1. Inspect a rendered position
+PYTHONHASHSEED=0 .venv/bin/python -m cataneval render-sample --seed 3
 
-# 2. Build a quick smoke exam (12 positions x 16 playouts)
-PYTHONHASHSEED=0 cataneval build-exam --positions 12 --playouts 16 --out data/exam_smoke.json
+# 2. Run the 30-position go/no-go pilot before an overnight 300-position build
+PYTHONHASHSEED=0 .venv/bin/python -m cataneval build-exam \
+  --positions 30 --screen-playouts 16 --confirm-playouts 32 --final-playouts 128 \
+  --workers 16 --out data/exam_pilot30.json --prompts-out data/exam_pilot30_prompts.json
 
-# 3. Build the full 300-position v1 exam (checkpointed & resumable)
-PYTHONHASHSEED=0 cataneval build-exam --positions 300 --playouts 48 --out data/exam_v1.json
+# 3. Evaluate baselines & compare with paired bootstrap
+PYTHONHASHSEED=0 .venv/bin/python -m cataneval eval --exam data/exam_pilot30.json --agent random --out results/random.json
+PYTHONHASHSEED=0 .venv/bin/python -m cataneval eval --exam data/exam_pilot30.json --agent value_fn --out results/value_fn.json
+PYTHONHASHSEED=0 .venv/bin/python -m cataneval compare results/value_fn.json results/random.json
 
-# 4. Evaluate baselines or LLMs (hard $50 budget cap by default)
-PYTHONHASHSEED=0 cataneval eval --exam data/exam_smoke.json --agent random
-PYTHONHASHSEED=0 cataneval eval --exam data/exam_smoke.json --agent value_fn
-PYTHONHASHSEED=0 cataneval eval --exam data/exam_smoke.json --agent anthropic:claude-sonnet-4-5 --cache results/sonnet.jsonl --out results/sonnet.json
+# 4. Evaluate an LLM (enforces per-model pricing + $50 budget cap + safe raw caching)
+PYTHONHASHSEED=0 .venv/bin/python -m cataneval eval \
+  --exam data/exam_pilot30.json --agent anthropic:claude-sonnet-4-5 --out results/sonnet.json
 
-# 5. Inspect any scored exam position
-cataneval inspect --exam data/exam_smoke.json --index 0
+# 5. Build the full 300-position v1 exam (checkpointed & resumable)
+PYTHONHASHSEED=0 .venv/bin/python -m cataneval build-exam \
+  --positions 300 --screen-playouts 16 --confirm-playouts 32 --final-playouts 128 \
+  --workers 16 --out data/exam_v1.json --prompts-out data/exam_v1_prompts.json
 ```
-
-## Architecture
-
-- `cataneval/replay.py` — Lossless JSON snapshots via `(seed, action_records)` + canonical legal-move ordering.
-- `cataneval/render.py` — Token-efficient, LLM-readable board renderer that strictly hides opponent hands, unplayed dev cards, and secret VP cards.
-- `cataneval/scorer.py` — Paired Common Random Numbers (CRN) playout scorer with injected dice streams, per-rollout hidden dev-deck reshuffling, and paired-difference standard errors.
-- `cataneval/dataset.py` — Phase-stratified position sampling, spread filtering, multiprocessing, and JSONL checkpoint/resume.
-- `cataneval/prompts.py` & `cataneval/agents.py` — Prompt template, move parser, baseline agents, and zero-dependency HTTP adapters for Anthropic, OpenAI/OpenRouter/Ollama, and Gemini.
-- `cataneval/evaluate.py` & `cataneval/cli.py` — Evaluation runner with JSONL response caching, USD budget cap, per-phase breakdown, and CLI.
 
 ## Tests
 
