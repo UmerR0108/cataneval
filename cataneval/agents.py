@@ -435,11 +435,17 @@ class ClaudeCodeAgent(BaseAgent):
         dt = time.perf_counter() - t0
 
         if proc.returncode != 0:
-            msg = (proc.stderr or proc.stdout or "").strip()[:500]
-            low = msg.lower()
-            if "rate limit" in low or "quota" in low or "usage limit" in low or "hit your limit" in low:
-                raise QuotaExhaustedError(f"Claude Code plan limit reached: {msg}")
-            raise RuntimeError(f"claude -p exited {proc.returncode}: {msg}")
+            err_msg = (proc.stderr or "").strip()
+            if not err_msg and proc.stdout:
+                try:
+                    err_json = json.loads(proc.stdout)
+                    err_msg = str(err_json.get("result") or proc.stdout)[:500]
+                except Exception:
+                    err_msg = proc.stdout.strip()[:500]
+            low = err_msg.lower()
+            if any(k in low for k in ("rate limit", "quota", "usage limit", "hit your limit", "limit reached", "resets ")):
+                raise QuotaExhaustedError(f"Claude Code plan limit reached: {err_msg}")
+            raise RuntimeError(f"claude -p exited {proc.returncode}: {err_msg[:500]}")
 
         data = json.loads(proc.stdout)
         if data.get("is_error"):
