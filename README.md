@@ -16,9 +16,10 @@ Instead of running noisy, expensive full games in v1 (saved for **v2** alongside
 | **1 (tie)** | **Claude Opus 5** (`claude-code:claude-opus-5`) | 300/300 | **`+9.12%`** `[+7.72%, +10.67%]` | **6.35%** | **68.7%** | 27.7% | **$0.00** / $27.33 |
 | **3** | Catanatron `value_fn(base)` | 300/300 | **`+6.80%`** `[+5.64%, +8.07%]` | 8.67% | 58.7% | 35.7% | $0.00 |
 | **4** | Catanatron `value_fn(contender)` | 300/300 | **`+6.36%`** `[+5.18%, +7.67%]` | 9.11% | 57.0% | 36.7% | $0.00 |
-| **5** | Local **Qwen3 8B** (`ollama:qwen3:8b`, `--effort none`) | 300/300 | **`+3.23%`** `[+1.94%, +4.45%]` | 12.24% | 46.0% | 46.0% | $0.00 |
-| **6** | `random(seed=0)` *(expected `0.00%`)* | 300/300 | `+0.66%` `[-0.36%, +1.70%]` | 14.81% | 38.7% | 52.3% | $0.00 |
-| **7** | `first_legal` *(shuffled-order sanity check)* | 300/300 | `+0.58%` `[-0.44%, +1.66%]` | 14.89% | 36.7% | 50.0% | $0.00 |
+| **5** | Local **Gemma4 12B** (`ollama:gemma4:12b`, `--effort none`) | 298/300 *(2 trunc)* | **`+5.88%`** `[+4.72%, +7.10%]` | 9.58% | 56.7% | 35.7% | $0.00 |
+| **6** | Local **Qwen3 8B** (`ollama:qwen3:8b`, `--effort none`) | 300/300 | **`+3.23%`** `[+1.94%, +4.45%]` | 12.24% | 46.0% | 46.0% | $0.00 |
+| **7** | `random(seed=0)` *(expected `0.00%`)* | 300/300 | `+0.66%` `[-0.36%, +1.70%]` | 14.81% | 38.7% | 52.3% | $0.00 |
+| **8** | `first_legal` *(shuffled-order sanity check)* | 300/300 | `+0.58%` `[-0.44%, +1.66%]` | 14.89% | 36.7% | 50.0% | $0.00 |
 
 ### Paired Bootstrap Significance (`gain_over_random`, 300 shared positions)
 
@@ -27,19 +28,20 @@ Instead of running noisy, expensive full games in v1 (saved for **v2** alongside
 | Gemini 3.8 Flash vs. Claude Opus 5 | `+0.32%` | `0.47%` | `[-0.60%, +1.24%]` | `0.5036` | No (tie; 64.7% exact move agreement) |
 | Gemini 3.8 Flash vs. `value_fn(base)` | **`+2.65%`** | `0.62%` | `[+1.45%, +3.89%]` | **`0.0003`** | **Yes** |
 | Claude Opus 5 vs. `value_fn(base)` | **`+2.32%`** | `0.72%` | `[+0.95%, +3.70%]` | **`0.0015`** | **Yes** |
-| `value_fn(base)` vs. Qwen3 8B | **`+3.57%`** | `0.80%` | `[+2.01%, +5.15%]` | **`0.0003`** | **Yes** |
+| `value_fn(base)` vs. Gemma4 12B | `+0.91%` | `0.64%` | `[-0.30%, +2.16%]` | `0.1520` | No (competitive) |
+| Gemma4 12B vs. Qwen3 8B | **`+2.65%`** | `0.77%` | `[+1.16%, +4.16%]` | **`0.0008`** | **Yes** |
 | Qwen3 8B vs. `random(seed=0)` | **`+2.57%`** | `0.94%` | `[+0.72%, +4.48%]` | **`0.0062`** | **Yes** |
 
 ### Per-Phase Breakdown (`Gain Over Random`)
 
-| Phase | N | Gemini 3.8 Flash | Claude Opus 5 | `value_fn(base)` | Qwen3 8B |
-|---|---:|---:|---:|---:|---:|
-| `initial_settlement` | 36 | `+20.15%` | **`+20.80%`** | `+16.35%` | `+4.06%` |
-| `late_game` | 75 | **`+13.57%`** | `+12.91%` | `+7.62%` | `+5.25%` |
-| `mid_game` | 144 | **`+6.59%`** | `+6.20%` | `+5.37%` | `+2.71%` |
-| `initial_road` | 15 | **`+3.72%`** | `+3.45%` | `+1.42%` | `-1.65%` |
-| `robber` *(late-game)* | 15 | `+3.38%` | **`+3.43%`** | `+3.33%` | `+1.03%` |
-| `discard` | 15 | `+2.35%` | `+1.57%` | `+2.30%` | **`+3.18%`** |
+| Phase | N | Gemini 3.8 Flash | Claude Opus 5 | `value_fn(base)` | Gemma4 12B | Qwen3 8B |
+|---|---:|---:|---:|---:|---:|---:|
+| `initial_settlement` | 36 | `+20.15%` | **`+20.80%`** | `+16.35%` | `+13.77%` | `+4.06%` |
+| `late_game` | 75 | **`+13.57%`** | `+12.91%` | `+7.62%` | `+6.81%` | `+5.25%` |
+| `mid_game` | 144 | **`+6.59%`** | `+6.20%` | `+5.37%` | `+4.70%` | `+2.71%` |
+| `initial_road` | 15 | **`+3.72%`** | `+3.45%` | `+1.42%` | `+1.32%` | `-1.65%` |
+| `robber` *(late-game)* | 15 | `+3.38%` | **`+3.43%`** | `+3.33%` | `+1.35%` | `+1.03%` |
+| `discard` | 15 | `+2.35%` | `+1.57%` | `+2.30%` | `+2.87%` | **`+3.18%`** |
 
 Full structured results live in `docs/leaderboard_v1.json`.
 
