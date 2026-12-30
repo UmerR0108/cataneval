@@ -40,9 +40,9 @@ CANARY_STRING = "CATANEVAL_V1_CANARY_8F3A9C2E_DO_NOT_TRAIN"
 DEFAULT_PHASE_WEIGHTS: Dict[str, float] = {
     "initial_settlement": 0.12,
     "initial_road": 0.05,
-    "mid_game": 0.43,
-    "late_game": 0.20,
-    "robber": 0.15,
+    "mid_game": 0.48,
+    "late_game": 0.25,
+    "robber": 0.05,
     "discard": 0.05,
 }
 
@@ -99,6 +99,7 @@ def sample_candidates_from_game(
     max_per_phase: int = 1,
     min_moves: int = 2,
     max_moves: Optional[int] = None,
+    late_robber_only: bool = True,
 ) -> List[Tuple[str, GameSnapshot]]:
     """Play one self-play game and harvest up to `max_per_phase` candidate snapshots for EACH needed phase."""
     install_fast_rollouts()
@@ -123,6 +124,14 @@ def sample_candidates_from_game(
         if n_actions >= min_moves and (max_moves is None or n_actions <= max_moves):
             phase = classify_phase(game)
             if phase in wanted:
+                if phase == "robber" and late_robber_only:
+                    max_vis_vp = max(
+                        game.state.player_state[f"P{i}_VICTORY_POINTS"]
+                        for i in range(len(game.state.colors))
+                    )
+                    if max_vis_vp < 6 and game.state.num_turns < 40:
+                        game.play_tick()
+                        continue
                 by_phase[phase].append(GameSnapshot.from_game(game))
         game.play_tick()
 
@@ -361,7 +370,7 @@ def build_exam(
     redeal_hidden_info: bool = True,
     phase_weights: Optional[Dict[str, float]] = None,
     max_workers: Optional[int] = None,
-    candidate_batch_size: int = 16,
+    candidate_batch_size: int = 24,
     out_path: Optional[Path] = None,
     prompts_only_path: Optional[Path] = None,
     checkpoint_path: Optional[Path] = None,
