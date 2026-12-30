@@ -438,5 +438,24 @@ class TestNewModelSetups(unittest.TestCase):
             self.assertEqual(len(cp.read_text(encoding="utf-8").splitlines()), 1)
 
 
+
+    def test_ollama_passes_reasoning_effort(self) -> None:
+        agent = OpenAICompatibleAgent(
+            "qwen3:8b",
+            provider_label="ollama",
+            base_url="http://127.0.0.1:11434/v1/chat/completions",
+            api_key_env="",
+            effort="none",
+        )
+        payload = agent.build_payload("sys", "user")
+        self.assertEqual(payload.get("reasoning_effort"), "none")
+
+    def test_spearman_rank_corr(self) -> None:
+        from cataneval.scorer import spearman_rank_corr
+
+        self.assertAlmostEqual(spearman_rank_corr([1.0, 2.0, 3.0], [10.0, 20.0, 30.0]), 1.0, places=6)
+        self.assertAlmostEqual(spearman_rank_corr([1.0, 2.0, 3.0], [30.0, 20.0, 10.0]), -1.0, places=6)
+
+
 if __name__ == "__main__":
     unittest.main()

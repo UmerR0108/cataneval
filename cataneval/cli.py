@@ -274,6 +274,79 @@ def compare_cmd(report_a: str, report_b: str, metric: str) -> None:
     console.print(json.dumps(res, indent=2))
 
 
+@main.command("validate-policy")
+@click.option("--exam", "exam_path", required=True, type=click.Path(exists=True))
+@click.option("--policy", default="contender", type=click.Choice(["base", "contender"]), help="Second rollout policy.")
+@click.option("--playouts", default=64, type=int, help="Paired playouts per move under the second policy.")
+@click.option("--limit", default=None, type=int, help="Validate only the first N positions.")
+@click.option("--workers", default=16, type=int, help="Parallel worker processes.")
+@click.option("--out", "out_path", default=None, type=click.Path(), help="Optional JSON report path.")
+def validate_policy_cmd(
+    exam_path: str,
+    policy: str,
+    playouts: int,
+    limit: Optional[int],
+    workers: int,
+    out_path: Optional[str],
+) -> None:
+    """Re-score exam positions under a second rollout policy and report rank correlation."""
+    from .replay import GameSnapshot
+    from .scorer import score_position, spearman_rank_corr
+
+    exam = load_exam(Path(exam_path))
+    positions = exam["positions"][:limit] if limit is not None else exam["positions"]
+    rows = []
+    for idx, pos in enumerate(positions, start=1):
+        snap = GameSnapshot.from_dict(pos["snapshot"])
+        alt = score_position(
+            snap,
+            num_playouts=playouts,
+            namespace=f"validate_{policy}",
+            rollout_value_fn=policy,
+            redeal_hidden_info=bool(pos["scoring"].get("redeal_hidden_info", True)),
+            order_variant=int(pos["scoring"].get("order_variant", 0)),
+            max_workers=workers,
+        )
+        base_wps = [m["win_prob"] for m in pos["scoring"]["moves"]]
+        alt_wps = [m["win_prob"] for m in alt["moves"]]
+        rho = spearman_rank_corr(base_wps, alt_wps)
+        base_best_idx = int(pos["scoring"]["best_move_number"]) - 1
+        alt_loss_of_base_best = float(alt["moves"][base_best_idx]["crossfit_loss"])
+        rows.append(
+            {
+                "position_id": pos["id"],
+                "phase": pos["phase"],
+                "num_moves": len(base_wps),
+                "spearman_rho": round(rho, 4),
+                "base_best": pos["scoring"]["best_move_number"],
+                "alt_best": alt["best_move_number"],
+                "alt_cf_loss_of_base_best": round(alt_loss_of_base_best, 4),
+            }
+        )
+        console.print(
+            f"[{idx}/{len(positions)}] {pos['id']} ({pos['phase']}, K={len(base_wps)}): "
+            f"spearman={rho:+.3f}, alt_cf_loss(base_best)={alt_loss_of_base_best*100:.2f}%"
+        )
+
+    mean_rho = sum(r["spearman_rho"] for r in rows) / max(1, len(rows))
+    mean_cross_loss = sum(r["alt_cf_loss_of_base_best"] for r in rows) / max(1, len(rows))
+    summary = {
+        "exam": str(exam_path),
+        "second_policy": policy,
+        "playouts": playouts,
+        "num_positions": len(rows),
+        "mean_spearman_rho": round(mean_rho, 4),
+        "mean_alt_cf_loss_of_base_best": round(mean_cross_loss, 4),
+        "low_agreement_positions": [r["position_id"] for r in rows if r["spearman_rho"] < 0.3],
+        "positions": rows,
+    }
+    console.print(json.dumps({k: v for k, v in summary.items() if k != "positions"}, indent=2))
+    if out_path:
+        p = Path(out_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(summary, indent=2), encoding="utf-8", newline="\n")
+
+
 @main.command("inspect")
 @click.option("--exam", "exam_path", required=True, type=click.Path(exists=True))
 @click.option("--index", default=0, type=int, help="0-based position index.")

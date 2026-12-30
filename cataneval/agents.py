@@ -669,6 +669,8 @@ class OpenAICompatibleAgent(BaseAgent):
             payload["max_tokens"] = self.max_tokens
             if self.temperature is not None:
                 payload["temperature"] = self.temperature
+            if self.effort is not None:
+                payload["reasoning_effort"] = self.effort
         return payload
 
     def decide_position(self, position: Dict[str, Any]) -> AgentDecision:
