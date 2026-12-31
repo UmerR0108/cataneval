@@ -142,18 +142,38 @@ All v2.1 flags default to **off** so v2.0 commands and manifest hashes remain by
 - **Strict v2.1 JSON parser:** Rejects truncated stops and never descends into malformed outer JSON objects (preventing quoted/nested chat injections from flipping actions), while using `strict=False` for raw newlines inside strings.
 - **Native Ollama context sizing (`--ollama-num-ctx`, e.g. `16384`):** Routes Ollama seats through native `/api/chat` with `options.num_ctx`, `options.num_predict`, and `think: false` for `--effort none`, fixing Ollama's default 4096 context ceiling.
 
-### Validation & Gate 3 Pilot Results
-- **Unit & regression suite:** 52/52 tests passing (`test_cataneval.py`, `test_v2_arena.py`, `test_v21_negotiation.py`), covering golden v2.0 manifest hashes, Blocker 1 malformed-chat parser defense, sanitizer fuzzing, 4-seat counter swaps, end-to-end affordability-leak invariance, hidden-info note fuzzing, and exact prompt-resume verification across move, offer, response, and confirm events.
-- **Stress tests:** 1,000 v2.0 `random_trade` games (41,057 swaps) + 200 v2.1 `random_trade` games with `--counter-offers --chat --notes` enabled (exercising 6,411 original + 7,418 counter swaps and full responder polling; bots emit empty chat/notes) — **0** card-conservation, negative-hand, or snapshot-replay errors.
+### Interactive HTML Replay Viewer (`cataneval/viewer.py`)
+Export any v2.0 or v2.1 arena run to a self-contained, zero-CDN static HTML viewer (`cataneval export-replay <arena_dir>`) featuring an inline SVG VP-race chart, grouped trade/counter-offer cards, sanitized table-talk bubbles, per-seat filters, and toggleable private scratchpad notes (`--no-notes` strips private notes before publishing).
+
+### Validation, Matched Pilots & Multi-LLM Showcase
+- **Unit & regression suite:** 57/57 tests passing (`test_cataneval.py`, `test_v2_arena.py`, `test_v21_negotiation.py`, `test_viewer.py`), covering golden v2.0 manifest hashes, Blocker 1 malformed-chat parser defense, sanitizer fuzzing, 4-seat counter swaps, end-to-end affordability-leak invariance, hidden-info note fuzzing, byte-exact prompt resume across move/offer/response/confirm events, per-seat spec overrides, and XSS-safe HTML export.
+- **Stress tests:** 1,000 v2.0 `random_trade` games (41,057 swaps) + 200 v2.1 `random_trade` games with `--counter-offers --chat --notes` enabled (6,411 original + 7,418 counter swaps, full responder polling) — **0** card-conservation, negative-hand, or snapshot-replay errors.
 - **100-game matched 2v2 bot baseline (25 Williams blocks, seeds `8500–8524`, `trade_value_fn`×2 vs. `value_fn`×2):**
   - **Trading ON:** `60–40` wins (`+10.0 pp`/seat, `t=+3.10`, **`p=0.0049`**, `+0.43 VP` `p=0.0029`).
   - **Trading OFF:** `48–52` wins (`-2.0 pp`/seat, `p=0.425`, null).
   - **Difference-in-Differences (ON − OFF):** **`+12.0 pp`/seat** (`p=0.0047`).
-- **Gate 3 live LLM pilots (v2.0, seed `9000`, 4 games vs. 3 `trade_value_fn` bots):**
-  - **Gemini 3.8 Flash:** **2/4 wins (50%)**, **9.25 mean VP**, **1.50 mean placement**, **303/303 valid JSON (100%)**, 0 truncations, 18.75 offers/G, 4.75 O / 0.50 P trades/G, **`$1.34` total**.
-  - **Local Gemma4 12B (`--effort none`, default 4096 ctx):** 0/4 wins, 5.75 mean VP, 2.88 mean placement, 18 truncations (all from Ollama's 4096 default `num_ctx`, fixed by `--ollama-num-ctx 16384`), `$0.00`.
+- **Matched Seed-`9000` Pilots (1 Williams block = 4 games vs. 3 `trade_value_fn` bots; protocol checks):**
 
-### Running the v2 Arena
+| Model & Mode | Wins | Mean VP | Mean Place | Mean Turns | Calls/G | Valid JSON | Truncs | Cost |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Gemini 3.8 Flash** (`--no-trading`) | **4/4 (100%)** | **10.00** | **1.00** | 74.5 | 43.5 | 174/174 | **0** | `$0.76` |
+| **Gemini 3.8 Flash** (v2.0 `--trading`) | **2/4 (50%)** | **9.25** | **1.50** | 68.2 | 75.8 | 303/303 | **0** | `$1.34` |
+| **Gemini 3.8 Flash** (v2.1 `--counter-offers --chat --notes`) | **3/4 (75%)** | **9.25** | **1.38** | 61.8 | 72.2 | 288/289 | **0** | `$1.18` |
+| Local **Gemma4 12B** (v2.0, default 4k ctx) | 0/4 (0%) | 5.75 | 2.88 | 81.2 | 61.5 | 225/246 | 18 | `$0.00` |
+| Local **Gemma4 12B** (v2.1 `--counter-offers`, `16k` native ctx) | 0/4 (0%) | 5.00 | 3.50 | 83.0 | 77.2 | 294/309 | **0** | `$0.00` |
+
+- **Multi-LLM v2.1 Negotiation Showcase (1 Williams block = 4 games, seed `9100`, `--trading --counter-offers --chat --notes`, 990 total calls, `0` truncations, `0` invalid moves):**
+
+| Rank | Seat | Wins | Mean VP | Mean Place | Offers/G | Trades O/P | Counters/G | Chat/G | Cost (Cash / Pro Equiv) |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **1** | **Claude Opus 5** (`claude-code`) | **3/4 (75%)** | **8.75** | **1.50** | 21.0 | 10.5 / 2.0 | 10.5 | 65.5 | `$0.00` / `$36.50` |
+| **2** | **Gemini 3.8 Flash** (`gemini`) | **1/4 (25%)** | **7.00** | **2.00** | 12.8 | 5.0 / 2.2 | 2.8 | 38.5 | `$1.37` |
+| **3** | `trade_value_fn` (bot) | 0/4 (0%) | 5.00 | 3.25 | 4.0 | 1.8 / 3.0 | 3.5 | 0.0 | `$0.00` |
+| **4** | Local **Gemma4 12B** (`16k` ctx) | 0/4 (0%) | 4.75 | 3.25 | 1.5 | 1.0 / 11.0 | 19.0 | 48.5 | `$0.00` |
+
+*(4-game blocks are protocol & negotiation showcases, not statistically powered rankings between frontier models.)*
+
+### Running the v2 Arena & Replay Viewer
 
 ```bash
 # Bot arena (25 Williams blocks = 100 matched games, trading enabled)
@@ -167,11 +187,14 @@ PYTHONHASHSEED=0 .venv/bin/python -m cataneval arena \
   --blocks 1 --start-seed 9000 --trading --counter-offers --chat --notes \
   --max-tokens 6144 --max-budget-usd 4.00 --out results/v21_pilot_gemini
 
-# Local Ollama with 16k native context (eliminates 4096 ctx truncations)
+# Mixed multi-LLM table with per-seat ?key=val overrides
 PYTHONHASHSEED=0 .venv/bin/python -m cataneval arena \
-  --seats ollama:gemma4:12b,trade_value_fn,trade_value_fn,trade_value_fn \
-  --blocks 1 --start-seed 9000 --trading --counter-offers --effort none \
-  --max-tokens 1536 --ollama-num-ctx 16384 --out results/v21_pilot_gemma4
+  --seats 'gemini:gemini-3.8-flash?max_tokens=6144,claude-code:claude-opus-5,ollama:gemma4:12b?effort=none&max_tokens=1536&num_ctx=16384,trade_value_fn' \
+  --blocks 1 --start-seed 9100 --trading --counter-offers --chat --notes \
+  --max-budget-usd 3.50 --out results/v21_showcase_3llm
+
+# Export any arena run to a self-contained HTML replay viewer
+PYTHONHASHSEED=0 .venv/bin/python -m cataneval export-replay results/v21_showcase_3llm
 ```
 
 ### Deferred to v2.2+
