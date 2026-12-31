@@ -9,6 +9,7 @@ import os
 import random
 import threading
 import time
+from urllib.parse import parse_qsl
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from dataclasses import dataclass
@@ -1336,6 +1337,20 @@ class LLMSeatPlayer(SeatPlayer):
         return ((arr[0], arr[1], arr[2], arr[3], arr[4]), tel, None)
 
 
+def _parse_seat_spec_overrides(spec: str) -> Tuple[str, Dict[str, str]]:
+    """Split optional `?k=v&...` per-seat overrides (e.g. `ollama:gemma4:12b?effort=none&num_ctx=16384`)."""
+    if "?" not in spec:
+        return spec, {}
+    base, query = spec.split("?", 1)
+    allowed = {"effort", "max_tokens", "num_ctx", "free_tier", "min_interval_s"}
+    overrides: Dict[str, str] = {}
+    for k, v in parse_qsl(query, keep_blank_values=False):
+        if k not in allowed:
+            raise ValueError(f"Unsupported per-seat override {k!r} in {spec!r}; allowed: {sorted(allowed)}")
+        overrides[k] = v
+    return base, overrides
+
+
 def build_seat_player(
     spec: str,
     seat_label: Optional[str] = None,
@@ -1354,33 +1369,44 @@ def build_seat_player(
     enable_notes: bool = False,
     ollama_num_ctx: Optional[int] = None,
 ) -> SeatPlayer:
-    """Create a SeatPlayer from a CLI agent spec (synchronous calls only; no batch pricing)."""
+    """Create a SeatPlayer from a CLI agent spec (supports optional `?effort=...&max_tokens=...&num_ctx=...`)."""
+    base_spec, ov = _parse_seat_spec_overrides(spec)
+    seat_max_tokens = int(ov["max_tokens"]) if "max_tokens" in ov else max_tokens
+    seat_effort = ov["effort"] if "effort" in ov else effort
+    if seat_effort is not None and seat_effort.strip() == "":
+        seat_effort = None
+    seat_free_tier = (ov["free_tier"].lower() in ("1", "true", "yes")) if "free_tier" in ov else free_tier
+    seat_min_interval = float(ov["min_interval_s"]) if "min_interval_s" in ov else min_interval_s
+    seat_num_ctx = int(ov["num_ctx"]) if "num_ctx" in ov else ollama_num_ctx
+    if seat_num_ctx is not None and seat_num_ctx < 1:
+        raise ValueError(f"Per-seat num_ctx must be >= 1, got {seat_num_ctx}")
+
     bot_exact = ("first_legal", "random", "random_trade", "value_fn", "trade_value_fn")
-    if spec in bot_exact or any(spec.startswith(p + ":") for p in ("value_fn", "trade_value_fn")):
+    if base_spec in bot_exact or any(base_spec.startswith(p + ":") for p in ("value_fn", "trade_value_fn")):
         return BotSeatPlayer(
-            spec=spec,
-            seat_label=seat_label,
+            spec=base_spec,
+            seat_label=seat_label or base_spec,
             propose_margin=bot_propose_margin,
             counter_margin=bot_counter_margin,
         )
-    if spec.startswith("gemini:") and effort is not None:
+    if base_spec.startswith("gemini:") and seat_effort is not None:
         raise ValueError(
             "Gemini adapter does not map --effort yet; omit --effort when running Gemini seats."
         )
     agent = create_agent(
-        spec,
-        max_tokens=max_tokens,
-        effort=effort,
-        free_tier=free_tier,
-        min_interval_s=min_interval_s,
+        base_spec,
+        max_tokens=seat_max_tokens,
+        effort=seat_effort,
+        free_tier=seat_free_tier,
+        min_interval_s=seat_min_interval,
         batch_pricing=False,
         allow_unpriced=allow_unpriced,
-        ollama_num_ctx=ollama_num_ctx if spec.startswith("ollama:") else None,
+        ollama_num_ctx=seat_num_ctx if base_spec.startswith("ollama:") else None,
     )
     return LLMSeatPlayer(
         spec=spec,
         agent=agent,
-        seat_label=seat_label,
+        seat_label=seat_label or base_spec,
         enable_trading=enable_trading,
         max_offers_per_turn=max_offers_per_turn,
         max_cards_per_side=max_cards_per_side,
@@ -2424,12 +2450,13 @@ def run_williams_arena(
     # Validate & construct seats BEFORE touching or claiming `out_dir`.
     counts: Dict[str, int] = defaultdict(int)
     totals: Dict[str, int] = defaultdict(int)
-    for sp in agent_specs:
-        totals[sp] += 1
+    base_names = [_parse_seat_spec_overrides(sp)[0] for sp in agent_specs]
+    for bn in base_names:
+        totals[bn] += 1
     base_players: List[SeatPlayer] = []
-    for sp in agent_specs:
-        counts[sp] += 1
-        label = f"{sp}#{counts[sp]}" if totals[sp] > 1 else sp
+    for sp, bn in zip(agent_specs, base_names):
+        counts[bn] += 1
+        label = f"{bn}#{counts[bn]}" if totals[bn] > 1 else bn
         base_players.append(
             build_seat_player(
                 sp,

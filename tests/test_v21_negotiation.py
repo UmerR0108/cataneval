@@ -699,5 +699,19 @@ class TestV21CountersHiddenInfoAndResume(unittest.TestCase):
             )
 
 
+    def test_per_seat_query_overrides(self) -> None:
+        from cataneval.arena import build_seat_player
+
+        seat = build_seat_player("ollama:gemma4:12b?effort=none&max_tokens=1536&num_ctx=16384")
+        self.assertIsInstance(seat, LLMSeatPlayer)
+        assert isinstance(seat, LLMSeatPlayer)
+        self.assertEqual(seat.label, "ollama:gemma4:12b")
+        self.assertEqual(seat.agent.effort, "none")
+        self.assertEqual(seat.agent.max_tokens, 1536)
+        self.assertEqual(seat.agent.ollama_num_ctx, 16384)
+        with self.assertRaises(ValueError):
+            build_seat_player("ollama:gemma4:12b?bogus=1")
+
+
 if __name__ == "__main__":
     unittest.main()
