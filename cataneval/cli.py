@@ -534,6 +534,30 @@ def arena_cmd(
     )
 
 
+@main.command("export-replay")
+@click.argument("arena_dir", type=click.Path(exists=True, file_okay=False))
+@click.option("--out", "html_out", default=None, type=click.Path(), help="Output HTML file path.")
+@click.option("--game-id", default=None, type=str, help="Optional single game_id to export.")
+@click.option(
+    "--include-notes/--no-notes",
+    default=True,
+    help="Include private scratchpad notes in the HTML payload (use --no-notes to strip them before sharing).",
+)
+def export_replay_cmd(
+    arena_dir: str, html_out: Optional[str], game_id: Optional[str], include_notes: bool
+) -> None:
+    """Export an arena run directory to a self-contained HTML negotiation & VP replay viewer."""
+    from .viewer import export_replay_html
+
+    src = Path(arena_dir)
+    dst = Path(html_out) if html_out else (src / "replay.html")
+    try:
+        written = export_replay_html(src, dst, game_id=game_id, include_notes=include_notes)
+    except (FileNotFoundError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    console.print(f"Exported interactive replay viewer to {written}")
+
+
 @main.command("inspect")
 @click.option("--exam", "exam_path", required=True, type=click.Path(exists=True))
 @click.option("--index", default=0, type=int, help="0-based position index.")

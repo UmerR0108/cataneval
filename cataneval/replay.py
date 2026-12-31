@@ -6,7 +6,7 @@ import hashlib
 import random
 import sys
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Any, Dict, List, Optional, Sequence, Tuple
 
 from catanatron.game import Game
 from catanatron.models.enums import Action, ActionRecord, ActionType
@@ -227,6 +227,7 @@ def replay_snapshot(
     snapshot: GameSnapshot,
     players: Optional[Sequence[Any]] = None,
     validate: bool = True,
+    step_cb: Optional[Callable[[Game, ActionRecord], None]] = None,
 ) -> Game:
     """Deterministically reconstruct the exact Game state from a GameSnapshot."""
     seated = list(players) if players is not None else make_default_players()
@@ -267,4 +268,6 @@ def replay_snapshot(
             game.execute(act, validate_action=False, action_record=rec)
         else:
             game.execute(act, validate_action=validate, action_record=rec)
+        if step_cb is not None:
+            step_cb(game, rec)
     return game
