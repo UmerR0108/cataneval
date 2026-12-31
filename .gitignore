@@ -9,3 +9,5 @@ data/*.log
 data/exam_smoke.*
 data/exam_pilot*
 data/exam_v1.json
+
+node_modules/

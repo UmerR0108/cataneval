@@ -1,0 +1,86 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@import "@fontsource-variable/besley";
+@import "@fontsource-variable/schibsted-grotesk";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+    --font-heading: 'Besley Variable', Georgia, serif;
+    --font-sans: 'Schibsted Grotesk Variable', system-ui, sans-serif;
+    --color-ring: var(--ring);
+    --color-good: var(--good);
+    --color-warn: var(--warn);
+    --color-input: var(--input);
+    --color-border: var(--border);
+    --color-destructive: var(--destructive);
+    --color-accent-foreground: var(--accent-foreground);
+    --color-accent: var(--accent);
+    --color-muted-foreground: var(--muted-foreground);
+    --color-muted: var(--muted);
+    --color-secondary-foreground: var(--secondary-foreground);
+    --color-secondary: var(--secondary);
+    --color-primary-foreground: var(--primary-foreground);
+    --color-primary: var(--primary);
+    --color-popover-foreground: var(--popover-foreground);
+    --color-popover: var(--popover);
+    --color-card-foreground: var(--card-foreground);
+    --color-card: var(--card);
+    --color-foreground: var(--foreground);
+    --color-background: var(--background);
+    --radius-sm: calc(var(--radius) * 0.6);
+    --radius-md: calc(var(--radius) * 0.8);
+    --radius-lg: var(--radius);
+    --radius-xl: calc(var(--radius) * 1.4);
+    --radius-2xl: calc(var(--radius) * 1.8);
+    --radius-3xl: calc(var(--radius) * 2.2);
+    --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+:root {
+    --background: #ffffff; --foreground: #1b2d38;
+    --card: #ffffff; --card-foreground: #1b2d38; --popover: #ffffff; --popover-foreground: #1b2d38;
+    --primary: #1d5470; --primary-foreground: #ffffff;
+    --secondary: #edf2f4; --secondary-foreground: #1b2d38; --muted: #edf2f4; --muted-foreground: #566a76;
+    --accent: #e4edf1; --accent-foreground: #1b2d38; --destructive: #a5352a;
+    --border: #d5dfe4; --input: #c3d0d7; --ring: #1d5470; --radius: 0.4rem;
+    --good: #2f6b47; --warn: #8a5a12;
+    --seat-red: #b23a30; --seat-blue: #2f659f; --seat-orange: #c56e17; --seat-white: #a39c8b;
+}
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+    }
+  body {
+    @apply bg-background text-foreground;
+    }
+  html {
+    @apply font-sans;
+    }
+}
+html { background: #a9cde4; }
+body { background: transparent; -webkit-font-smoothing: antialiased; }
+h1, h2, h3 { text-wrap: balance; }
+
+/* Labels pinned to things on the board. */
+.tag {
+  padding: 3px 9px; border-radius: 4px; background: #fff; color: #1b2d38; white-space: nowrap; pointer-events: none;
+  font-size: 13px; line-height: 1.35; font-weight: 500; box-shadow: 0 1px 3px rgb(20 40 52 / 0.28); user-select: none;
+}
+.tag b { font-weight: 700; }
+.tag-stack { text-align: center; }
+.tag-stack b { display: block; font-family: var(--font-heading); font-size: 17px; line-height: 1.15; }
+.tag-yes { background: #1d5470; color: #fff; }
+.tag-seat i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; box-shadow: 0 0 0 1px rgb(20 40 52 / 0.25); }
+.bubble {
+  width: 210px; padding: 8px 11px; border-radius: 6px; background: #fff; color: #1b2d38; border-left: 5px solid; pointer-events: none;
+  font-size: 13px; line-height: 1.4; box-shadow: 0 2px 8px rgb(20 40 52 / 0.25); user-select: none;
+}
+.bubble-lg { width: 330px; padding: 12px 15px; font-size: 15px; transition: opacity 0.25s; }
+@media (max-width: 899px) {
+  .tag { font-size: 11px; padding: 2px 6px; } .tag-stack { width: 54px; padding: 2px; font-size: 9.5px; line-height: 1.15; white-space: normal; } .tag-stack b { font-size: 13px; }
+  .bubble { width: 160px; font-size: 11px; } .bubble-lg { width: 230px; font-size: 12.5px; }
+}
+.scroller { scrollbar-width: thin; scrollbar-color: #b9c8d0 transparent; }
+@media (prefers-reduced-motion: reduce) { *, ::before, ::after { animation: none !important; transition: none !important; } }

@@ -144,6 +144,16 @@ All v2.1 flags default to **off** so v2.0 commands and manifest hashes remain by
 - **Strict v2.1 JSON parser:** Rejects truncated stops and never descends into malformed outer JSON objects (preventing quoted/nested chat injections from flipping actions), while using `strict=False` for raw newlines inside strings.
 - **Native Ollama context sizing (`--ollama-num-ctx`, e.g. `16384`):** Routes Ollama seats through native `/api/chat` with `options.num_ctx`, `options.num_predict`, and `think: false` for `--effort none`, fixing Ollama's default 4096 context ceiling.
 
+### Website (`web/`, built into `docs/`)
+A scroll-driven 3D tour of the methodology that ends on an interactive board for the leaderboard, 36 sample positions, and 4 game replays. Built with React, Three.js, and shadcn/ui; all terrain and pieces are generated in code. Data comes from `scripts/export_web_data.py`.
+
+```bash
+cd web && npm install
+npm run dev      # local development
+npm run build    # writes docs/index.html and docs/assets/
+node tools/check.mjs   # browser checks; needs Chrome and a running server (URL=... to override)
+```
+
 ### Interactive HTML Replay Viewer (`cataneval/viewer.py`)
 Export any v2.0 or v2.1 arena run to a self-contained, zero-CDN static HTML viewer (`cataneval export-replay <arena_dir>`) featuring an inline SVG VP-race chart, grouped trade/counter-offer cards, sanitized table-talk bubbles, per-seat filters, and toggleable private scratchpad notes (`--no-notes` strips private notes before publishing).
 
