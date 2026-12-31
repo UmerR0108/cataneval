@@ -1,0 +1,790 @@
+{
+  "schema_version": "1.0",
+  "exam_metadata": {
+    "prompt_version": "1.1",
+    "num_positions": 300,
+    "screen_playouts": 16,
+    "confirm_playouts": 32,
+    "final_playouts_per_move": 128,
+    "screen_alpha": 0.25,
+    "confirm_alpha": 0.05,
+    "min_crossfit_random_loss": 0.03,
+    "rollout_value_fn": "base",
+    "redeal_hidden_info": true,
+    "start_seed": 2000,
+    "last_seed_scanned": 3920,
+    "candidates_scanned": 4930,
+    "screen_passed": 546,
+    "confirm_passed": 300,
+    "phase_counts": {
+      "initial_settlement": 36,
+      "late_game": 75,
+      "robber": 15,
+      "mid_game": 144,
+      "initial_road": 15,
+      "discard": 15
+    },
+    "mean_moves_per_position": 15.03,
+    "mean_final_spread": 0.2679,
+    "mean_final_crossfit_random_loss": 0.1547,
+    "mean_final_value_fn_gain_over_random": 0.0682,
+    "mean_final_value_fn_crossfit_loss": 0.0865,
+    "build_seconds": 31957.53,
+    "exam_hash": "fce746adda28c4f8"
+  },
+  "leaderboard": [
+    {
+      "agent": "gemini:gemini-3.8-flash",
+      "positions": 300,
+      "mean_gain_over_random": 0.094456,
+      "ci95_gain_over_random": [
+        0.081385,
+        0.10896
+      ],
+      "mean_crossfit_loss": 0.06024,
+      "ci95_crossfit_loss": [
+        0.047625,
+        0.074248
+      ],
+      "statistically_tied_best_rate": 0.71,
+      "blunder_10pct_rate": 0.24,
+      "invalid_rate": 0.0133,
+      "truncated_rate": 0.0133,
+      "api_error_rate": 0.0,
+      "total_estimated_cost_usd": 1.3928,
+      "total_list_equiv_cost_usd": 0.0,
+      "by_phase": {
+        "discard": {
+          "count": 15,
+          "mean_gain_over_random": 0.023472,
+          "se_gain_over_random": 0.009242,
+          "mean_crossfit_loss": 0.021354,
+          "se_crossfit_loss": 0.013412,
+          "statistically_tied_best_rate": 0.8667,
+          "blunder_10pct_rate": 0.1333,
+          "invalid_rate": 0.0
+        },
+        "initial_road": {
+          "count": 15,
+          "mean_gain_over_random": 0.037153,
+          "se_gain_over_random": 0.023459,
+          "mean_crossfit_loss": 0.046354,
+          "se_crossfit_loss": 0.020648,
+          "statistically_tied_best_rate": 0.6667,
+          "blunder_10pct_rate": 0.2,
+          "invalid_rate": 0.0
+        },
+        "initial_settlement": {
+          "count": 36,
+          "mean_gain_over_random": 0.201494,
+          "se_gain_over_random": 0.025397,
+          "mean_crossfit_loss": 0.135159,
+          "se_crossfit_loss": 0.02671,
+          "statistically_tied_best_rate": 0.5556,
+          "blunder_10pct_rate": 0.4167,
+          "invalid_rate": 0.0278
+        },
+        "late_game": {
+          "count": 75,
+          "mean_gain_over_random": 0.135715,
+          "se_gain_over_random": 0.01782,
+          "mean_crossfit_loss": 0.071076,
+          "se_crossfit_loss": 0.013761,
+          "statistically_tied_best_rate": 0.6933,
+          "blunder_10pct_rate": 0.28,
+          "invalid_rate": 0.0133
+        },
+        "mid_game": {
+          "count": 144,
+          "mean_gain_over_random": 0.065891,
+          "se_gain_over_random": 0.006821,
+          "mean_crossfit_loss": 0.04829,
+          "se_crossfit_loss": 0.008785,
+          "statistically_tied_best_rate": 0.7153,
+          "blunder_10pct_rate": 0.2153,
+          "invalid_rate": 0.0139
+        },
+        "robber": {
+          "count": 15,
+          "mean_gain_over_random": 0.033785,
+          "se_gain_over_random": 0.008581,
+          "mean_crossfit_loss": -0.00625,
+          "se_crossfit_loss": 0.008531,
+          "statistically_tied_best_rate": 1.0,
+          "blunder_10pct_rate": 0.0,
+          "invalid_rate": 0.0
+        }
+      }
+    },
+    {
+      "agent": "claude-code:claude-opus-5",
+      "positions": 300,
+      "mean_gain_over_random": 0.091207,
+      "ci95_gain_over_random": [
+        0.077176,
+        0.106682
+      ],
+      "mean_crossfit_loss": 0.06349,
+      "ci95_crossfit_loss": [
+        0.050911,
+        0.076901
+      ],
+      "statistically_tied_best_rate": 0.6867,
+      "blunder_10pct_rate": 0.2767,
+      "invalid_rate": 0.0,
+      "truncated_rate": 0.0,
+      "api_error_rate": 0.0,
+      "total_estimated_cost_usd": 0.0,
+      "total_list_equiv_cost_usd": 27.3259,
+      "by_phase": {
+        "discard": {
+          "count": 15,
+          "mean_gain_over_random": 0.01566,
+          "se_gain_over_random": 0.010036,
+          "mean_crossfit_loss": 0.029167,
+          "se_crossfit_loss": 0.012422,
+          "statistically_tied_best_rate": 0.8667,
+          "blunder_10pct_rate": 0.1333,
+          "invalid_rate": 0.0
+        },
+        "initial_road": {
+          "count": 15,
+          "mean_gain_over_random": 0.034549,
+          "se_gain_over_random": 0.021981,
+          "mean_crossfit_loss": 0.048958,
+          "se_crossfit_loss": 0.021286,
+          "statistically_tied_best_rate": 0.7333,
+          "blunder_10pct_rate": 0.2667,
+          "invalid_rate": 0.0
+        },
+        "initial_settlement": {
+          "count": 36,
+          "mean_gain_over_random": 0.207964,
+          "se_gain_over_random": 0.024251,
+          "mean_crossfit_loss": 0.128689,
+          "se_crossfit_loss": 0.027186,
+          "statistically_tied_best_rate": 0.5278,
+          "blunder_10pct_rate": 0.4722,
+          "invalid_rate": 0.0
+        },
+        "late_game": {
+          "count": 75,
+          "mean_gain_over_random": 0.129083,
+          "se_gain_over_random": 0.017688,
+          "mean_crossfit_loss": 0.077708,
+          "se_crossfit_loss": 0.014911,
+          "statistically_tied_best_rate": 0.6533,
+          "blunder_10pct_rate": 0.32,
+          "invalid_rate": 0.0
+        },
+        "mid_game": {
+          "count": 144,
+          "mean_gain_over_random": 0.061989,
+          "se_gain_over_random": 0.007656,
+          "mean_crossfit_loss": 0.052192,
+          "se_crossfit_loss": 0.008666,
+          "statistically_tied_best_rate": 0.6875,
+          "blunder_10pct_rate": 0.25,
+          "invalid_rate": 0.0
+        },
+        "robber": {
+          "count": 15,
+          "mean_gain_over_random": 0.034306,
+          "se_gain_over_random": 0.009799,
+          "mean_crossfit_loss": -0.006771,
+          "se_crossfit_loss": 0.01031,
+          "statistically_tied_best_rate": 1.0,
+          "blunder_10pct_rate": 0.0,
+          "invalid_rate": 0.0
+        }
+      }
+    },
+    {
+      "agent": "value_fn(base)",
+      "positions": 300,
+      "mean_gain_over_random": 0.067978,
+      "ci95_gain_over_random": [
+        0.056384,
+        0.080686
+      ],
+      "mean_crossfit_loss": 0.086719,
+      "ci95_crossfit_loss": [
+        0.071615,
+        0.101771
+      ],
+      "statistically_tied_best_rate": 0.5867,
+      "blunder_10pct_rate": 0.3567,
+      "invalid_rate": 0.0,
+      "truncated_rate": 0.0,
+      "api_error_rate": 0.0,
+      "total_estimated_cost_usd": 0.0,
+      "total_list_equiv_cost_usd": 0.0,
+      "by_phase": {
+        "discard": {
+          "count": 15,
+          "mean_gain_over_random": 0.022951,
+          "se_gain_over_random": 0.008889,
+          "mean_crossfit_loss": 0.021875,
+          "se_crossfit_loss": 0.012988,
+          "statistically_tied_best_rate": 0.8667,
+          "blunder_10pct_rate": 0.1333,
+          "invalid_rate": 0.0
+        },
+        "initial_road": {
+          "count": 15,
+          "mean_gain_over_random": 0.014236,
+          "se_gain_over_random": 0.020577,
+          "mean_crossfit_loss": 0.069271,
+          "se_crossfit_loss": 0.025808,
+          "statistically_tied_best_rate": 0.6,
+          "blunder_10pct_rate": 0.3333,
+          "invalid_rate": 0.0
+        },
+        "initial_settlement": {
+          "count": 36,
+          "mean_gain_over_random": 0.163476,
+          "se_gain_over_random": 0.025418,
+          "mean_crossfit_loss": 0.173177,
+          "se_crossfit_loss": 0.028837,
+          "statistically_tied_best_rate": 0.4167,
+          "blunder_10pct_rate": 0.5833,
+          "invalid_rate": 0.0
+        },
+        "late_game": {
+          "count": 75,
+          "mean_gain_over_random": 0.076166,
+          "se_gain_over_random": 0.015832,
+          "mean_crossfit_loss": 0.130625,
+          "se_crossfit_loss": 0.019026,
+          "statistically_tied_best_rate": 0.48,
+          "blunder_10pct_rate": 0.4667,
+          "invalid_rate": 0.0
+        },
+        "mid_game": {
+          "count": 144,
+          "mean_gain_over_random": 0.053743,
+          "se_gain_over_random": 0.006477,
+          "mean_crossfit_loss": 0.060438,
+          "se_crossfit_loss": 0.008353,
+          "statistically_tied_best_rate": 0.6181,
+          "blunder_10pct_rate": 0.3056,
+          "invalid_rate": 0.0
+        },
+        "robber": {
+          "count": 15,
+          "mean_gain_over_random": 0.033264,
+          "se_gain_over_random": 0.008979,
+          "mean_crossfit_loss": -0.005729,
+          "se_crossfit_loss": 0.007527,
+          "statistically_tied_best_rate": 0.9333,
+          "blunder_10pct_rate": 0.0,
+          "invalid_rate": 0.0
+        }
+      }
+    },
+    {
+      "agent": "value_fn(contender)",
+      "positions": 300,
+      "mean_gain_over_random": 0.063629,
+      "ci95_gain_over_random": [
+        0.051828,
+        0.076712
+      ],
+      "mean_crossfit_loss": 0.091068,
+      "ci95_crossfit_loss": [
+        0.075859,
+        0.106615
+      ],
+      "statistically_tied_best_rate": 0.57,
+      "blunder_10pct_rate": 0.3667,
+      "invalid_rate": 0.0,
+      "truncated_rate": 0.0,
+      "api_error_rate": 0.0,
+      "total_estimated_cost_usd": 0.0,
+      "total_list_equiv_cost_usd": 0.0,
+      "by_phase": {
+        "discard": {
+          "count": 15,
+          "mean_gain_over_random": 0.022951,
+          "se_gain_over_random": 0.008889,
+          "mean_crossfit_loss": 0.021875,
+          "se_crossfit_loss": 0.012988,
+          "statistically_tied_best_rate": 0.8667,
+          "blunder_10pct_rate": 0.1333,
+          "invalid_rate": 0.0
+        },
+        "initial_road": {
+          "count": 15,
+          "mean_gain_over_random": 0.014236,
+          "se_gain_over_random": 0.020577,
+          "mean_crossfit_loss": 0.069271,
+          "se_crossfit_loss": 0.025808,
+          "statistically_tied_best_rate": 0.6,
+          "blunder_10pct_rate": 0.3333,
+          "invalid_rate": 0.0
+        },
+        "initial_settlement": {
+          "count": 36,
+          "mean_gain_over_random": 0.163476,
+          "se_gain_over_random": 0.025418,
+          "mean_crossfit_loss": 0.173177,
+          "se_crossfit_loss": 0.028837,
+          "statistically_tied_best_rate": 0.4167,
+          "blunder_10pct_rate": 0.5833,
+          "invalid_rate": 0.0
+        },
+        "late_game": {
+          "count": 75,
+          "mean_gain_over_random": 0.069291,
+          "se_gain_over_random": 0.015939,
+          "mean_crossfit_loss": 0.1375,
+          "se_crossfit_loss": 0.019033,
+          "statistically_tied_best_rate": 0.4533,
+          "blunder_10pct_rate": 0.48,
+          "invalid_rate": 0.0
+        },
+        "mid_game": {
+          "count": 144,
+          "mean_gain_over_random": 0.048263,
+          "se_gain_over_random": 0.006427,
+          "mean_crossfit_loss": 0.065918,
+          "se_crossfit_loss": 0.00888,
+          "statistically_tied_best_rate": 0.5972,
+          "blunder_10pct_rate": 0.3194,
+          "invalid_rate": 0.0
+        },
+        "robber": {
+          "count": 15,
+          "mean_gain_over_random": 0.033264,
+          "se_gain_over_random": 0.008979,
+          "mean_crossfit_loss": -0.005729,
+          "se_crossfit_loss": 0.007527,
+          "statistically_tied_best_rate": 0.9333,
+          "blunder_10pct_rate": 0.0,
+          "invalid_rate": 0.0
+        }
+      }
+    },
+    {
+      "agent": "ollama:gemma4:12b (effort=none)",
+      "positions": 300,
+      "mean_gain_over_random": 0.058848,
+      "ci95_gain_over_random": [
+        0.047168,
+        0.071027
+      ],
+      "mean_crossfit_loss": 0.095849,
+      "ci95_crossfit_loss": [
+        0.080044,
+        0.112593
+      ],
+      "statistically_tied_best_rate": 0.5667,
+      "blunder_10pct_rate": 0.3567,
+      "invalid_rate": 0.0067,
+      "truncated_rate": 0.0067,
+      "api_error_rate": 0.0,
+      "total_estimated_cost_usd": 0.0,
+      "total_list_equiv_cost_usd": 0.0,
+      "by_phase": {
+        "discard": {
+          "count": 15,
+          "mean_gain_over_random": 0.028681,
+          "se_gain_over_random": 0.009111,
+          "mean_crossfit_loss": 0.016146,
+          "se_crossfit_loss": 0.011474,
+          "statistically_tied_best_rate": 0.9333,
+          "blunder_10pct_rate": 0.0667,
+          "invalid_rate": 0.0
+        },
+        "initial_road": {
+          "count": 15,
+          "mean_gain_over_random": 0.013195,
+          "se_gain_over_random": 0.017716,
+          "mean_crossfit_loss": 0.070313,
+          "se_crossfit_loss": 0.023138,
+          "statistically_tied_best_rate": 0.5333,
+          "blunder_10pct_rate": 0.4,
+          "invalid_rate": 0.0
+        },
+        "initial_settlement": {
+          "count": 36,
+          "mean_gain_over_random": 0.137651,
+          "se_gain_over_random": 0.027156,
+          "mean_crossfit_loss": 0.199002,
+          "se_crossfit_loss": 0.025172,
+          "statistically_tied_best_rate": 0.2778,
+          "blunder_10pct_rate": 0.6944,
+          "invalid_rate": 0.0
+        },
+        "late_game": {
+          "count": 75,
+          "mean_gain_over_random": 0.068085,
+          "se_gain_over_random": 0.012114,
+          "mean_crossfit_loss": 0.138707,
+          "se_crossfit_loss": 0.021182,
+          "statistically_tied_best_rate": 0.48,
+          "blunder_10pct_rate": 0.4267,
+          "invalid_rate": 0.0267
+        },
+        "mid_game": {
+          "count": 144,
+          "mean_gain_over_random": 0.046961,
+          "se_gain_over_random": 0.007058,
+          "mean_crossfit_loss": 0.06722,
+          "se_crossfit_loss": 0.009018,
+          "statistically_tied_best_rate": 0.6181,
+          "blunder_10pct_rate": 0.2986,
+          "invalid_rate": 0.0
+        },
+        "robber": {
+          "count": 15,
+          "mean_gain_over_random": 0.013472,
+          "se_gain_over_random": 0.011354,
+          "mean_crossfit_loss": 0.014062,
+          "se_crossfit_loss": 0.012416,
+          "statistically_tied_best_rate": 0.8667,
+          "blunder_10pct_rate": 0.0,
+          "invalid_rate": 0.0
+        }
+      }
+    },
+    {
+      "agent": "ollama:qwen3:8b (effort=none)",
+      "positions": 300,
+      "mean_gain_over_random": 0.032301,
+      "ci95_gain_over_random": [
+        0.019386,
+        0.044451
+      ],
+      "mean_crossfit_loss": 0.122396,
+      "ci95_crossfit_loss": [
+        0.104844,
+        0.142031
+      ],
+      "statistically_tied_best_rate": 0.46,
+      "blunder_10pct_rate": 0.46,
+      "invalid_rate": 0.0,
+      "truncated_rate": 0.0,
+      "api_error_rate": 0.0,
+      "total_estimated_cost_usd": 0.0,
+      "total_list_equiv_cost_usd": 0.0,
+      "by_phase": {
+        "discard": {
+          "count": 15,
+          "mean_gain_over_random": 0.031806,
+          "se_gain_over_random": 0.009261,
+          "mean_crossfit_loss": 0.013021,
+          "se_crossfit_loss": 0.011754,
+          "statistically_tied_best_rate": 0.9333,
+          "blunder_10pct_rate": 0.0667,
+          "invalid_rate": 0.0
+        },
+        "initial_road": {
+          "count": 15,
+          "mean_gain_over_random": -0.016493,
+          "se_gain_over_random": 0.017044,
+          "mean_crossfit_loss": 0.1,
+          "se_crossfit_loss": 0.026036,
+          "statistically_tied_best_rate": 0.4,
+          "blunder_10pct_rate": 0.4667,
+          "invalid_rate": 0.0
+        },
+        "initial_settlement": {
+          "count": 36,
+          "mean_gain_over_random": 0.040646,
+          "se_gain_over_random": 0.027205,
+          "mean_crossfit_loss": 0.296007,
+          "se_crossfit_loss": 0.028449,
+          "statistically_tied_best_rate": 0.1389,
+          "blunder_10pct_rate": 0.8333,
+          "invalid_rate": 0.0
+        },
+        "late_game": {
+          "count": 75,
+          "mean_gain_over_random": 0.052521,
+          "se_gain_over_random": 0.015699,
+          "mean_crossfit_loss": 0.154271,
+          "se_crossfit_loss": 0.021574,
+          "statistically_tied_best_rate": 0.36,
+          "blunder_10pct_rate": 0.52,
+          "invalid_rate": 0.0
+        },
+        "mid_game": {
+          "count": 144,
+          "mean_gain_over_random": 0.027104,
+          "se_gain_over_random": 0.007018,
+          "mean_crossfit_loss": 0.087077,
+          "se_crossfit_loss": 0.009894,
+          "statistically_tied_best_rate": 0.5069,
+          "blunder_10pct_rate": 0.4167,
+          "invalid_rate": 0.0
+        },
+        "robber": {
+          "count": 15,
+          "mean_gain_over_random": 0.010347,
+          "se_gain_over_random": 0.008303,
+          "mean_crossfit_loss": 0.017188,
+          "se_crossfit_loss": 0.011236,
+          "statistically_tied_best_rate": 0.8667,
+          "blunder_10pct_rate": 0.0667,
+          "invalid_rate": 0.0
+        }
+      }
+    },
+    {
+      "agent": "random(seed=0)",
+      "positions": 300,
+      "mean_gain_over_random": 0.006624,
+      "ci95_gain_over_random": [
+        -0.005512,
+        0.019918
+      ],
+      "mean_crossfit_loss": 0.148073,
+      "ci95_crossfit_loss": [
+        0.130417,
+        0.167344
+      ],
+      "statistically_tied_best_rate": 0.3833,
+      "blunder_10pct_rate": 0.5333,
+      "invalid_rate": 0.0,
+      "truncated_rate": 0.0,
+      "api_error_rate": 0.0,
+      "total_estimated_cost_usd": 0.0,
+      "total_list_equiv_cost_usd": 0.0,
+      "by_phase": {
+        "discard": {
+          "count": 15,
+          "mean_gain_over_random": -0.029132,
+          "se_gain_over_random": 0.017565,
+          "mean_crossfit_loss": 0.073958,
+          "se_crossfit_loss": 0.019089,
+          "statistically_tied_best_rate": 0.6,
+          "blunder_10pct_rate": 0.3333,
+          "invalid_rate": 0.0
+        },
+        "initial_road": {
+          "count": 15,
+          "mean_gain_over_random": 0.028299,
+          "se_gain_over_random": 0.017893,
+          "mean_crossfit_loss": 0.055208,
+          "se_crossfit_loss": 0.019668,
+          "statistically_tied_best_rate": 0.6667,
+          "blunder_10pct_rate": 0.3333,
+          "invalid_rate": 0.0
+        },
+        "initial_settlement": {
+          "count": 36,
+          "mean_gain_over_random": -0.00688,
+          "se_gain_over_random": 0.017122,
+          "mean_crossfit_loss": 0.343533,
+          "se_crossfit_loss": 0.026513,
+          "statistically_tied_best_rate": 0.0556,
+          "blunder_10pct_rate": 0.9167,
+          "invalid_rate": 0.0
+        },
+        "late_game": {
+          "count": 75,
+          "mean_gain_over_random": 0.004291,
+          "se_gain_over_random": 0.019774,
+          "mean_crossfit_loss": 0.2025,
+          "se_crossfit_loss": 0.020669,
+          "statistically_tied_best_rate": 0.2667,
+          "blunder_10pct_rate": 0.64,
+          "invalid_rate": 0.0
+        },
+        "mid_game": {
+          "count": 144,
+          "mean_gain_over_random": 0.01251,
+          "se_gain_over_random": 0.007117,
+          "mean_crossfit_loss": 0.101671,
+          "se_crossfit_loss": 0.009196,
+          "statistically_tied_best_rate": 0.4375,
+          "blunder_10pct_rate": 0.4722,
+          "invalid_rate": 0.0
+        },
+        "robber": {
+          "count": 15,
+          "mean_gain_over_random": 0.008264,
+          "se_gain_over_random": 0.008446,
+          "mean_crossfit_loss": 0.019271,
+          "se_crossfit_loss": 0.011254,
+          "statistically_tied_best_rate": 0.7333,
+          "blunder_10pct_rate": 0.0667,
+          "invalid_rate": 0.0
+        }
+      }
+    },
+    {
+      "agent": "first_legal",
+      "positions": 300,
+      "mean_gain_over_random": 0.005816,
+      "ci95_gain_over_random": [
+        -0.004394,
+        0.016585
+      ],
+      "mean_crossfit_loss": 0.14888,
+      "ci95_crossfit_loss": [
+        0.131276,
+        0.167083
+      ],
+      "statistically_tied_best_rate": 0.3667,
+      "blunder_10pct_rate": 0.5167,
+      "invalid_rate": 0.0,
+      "truncated_rate": 0.0,
+      "api_error_rate": 0.0,
+      "total_estimated_cost_usd": 0.0,
+      "total_list_equiv_cost_usd": 0.0,
+      "by_phase": {
+        "discard": {
+          "count": 15,
+          "mean_gain_over_random": 0.031285,
+          "se_gain_over_random": 0.0088,
+          "mean_crossfit_loss": 0.013542,
+          "se_crossfit_loss": 0.010822,
+          "statistically_tied_best_rate": 0.9333,
+          "blunder_10pct_rate": 0.0667,
+          "invalid_rate": 0.0
+        },
+        "initial_road": {
+          "count": 15,
+          "mean_gain_over_random": 0.020486,
+          "se_gain_over_random": 0.021548,
+          "mean_crossfit_loss": 0.063021,
+          "se_crossfit_loss": 0.0242,
+          "statistically_tied_best_rate": 0.5333,
+          "blunder_10pct_rate": 0.2667,
+          "invalid_rate": 0.0
+        },
+        "initial_settlement": {
+          "count": 36,
+          "mean_gain_over_random": 0.012217,
+          "se_gain_over_random": 0.014841,
+          "mean_crossfit_loss": 0.324436,
+          "se_crossfit_loss": 0.02639,
+          "statistically_tied_best_rate": 0.0833,
+          "blunder_10pct_rate": 0.9167,
+          "invalid_rate": 0.0
+        },
+        "late_game": {
+          "count": 75,
+          "mean_gain_over_random": 0.02075,
+          "se_gain_over_random": 0.013013,
+          "mean_crossfit_loss": 0.186042,
+          "se_crossfit_loss": 0.020955,
+          "statistically_tied_best_rate": 0.3067,
+          "blunder_10pct_rate": 0.6133,
+          "invalid_rate": 0.0
+        },
+        "mid_game": {
+          "count": 144,
+          "mean_gain_over_random": -0.008974,
+          "se_gain_over_random": 0.006412,
+          "mean_crossfit_loss": 0.123155,
+          "se_crossfit_loss": 0.010593,
+          "statistically_tied_best_rate": 0.3472,
+          "blunder_10pct_rate": 0.4861,
+          "invalid_rate": 0.0
+        },
+        "robber": {
+          "count": 15,
+          "mean_gain_over_random": 0.017639,
+          "se_gain_over_random": 0.008567,
+          "mean_crossfit_loss": 0.009896,
+          "se_crossfit_loss": 0.014089,
+          "statistically_tied_best_rate": 0.8,
+          "blunder_10pct_rate": 0.0667,
+          "invalid_rate": 0.0
+        }
+      }
+    }
+  ],
+  "comparisons": [
+    {
+      "a": "gemini:gemini-3.8-flash",
+      "b": "claude-code:claude-opus-5",
+      "mean_diff": 0.003249,
+      "ci95": [
+        -0.006044,
+        0.012351
+      ],
+      "p_value": 0.5036,
+      "significant": false
+    },
+    {
+      "a": "gemini:gemini-3.8-flash",
+      "b": "value_fn(base)",
+      "mean_diff": 0.026478,
+      "ci95": [
+        0.014544,
+        0.038934
+      ],
+      "p_value": 0.0003,
+      "significant": true
+    },
+    {
+      "a": "claude-code:claude-opus-5",
+      "b": "value_fn(base)",
+      "mean_diff": 0.023229,
+      "ci95": [
+        0.009453,
+        0.036953
+      ],
+      "p_value": 0.0015,
+      "significant": true
+    },
+    {
+      "a": "value_fn(base)",
+      "b": "ollama:gemma4:12b (effort=none)",
+      "mean_diff": 0.00913,
+      "ci95": [
+        -0.002998,
+        0.021641
+      ],
+      "p_value": 0.152,
+      "significant": false
+    },
+    {
+      "a": "ollama:gemma4:12b (effort=none)",
+      "b": "ollama:qwen3:8b (effort=none)",
+      "mean_diff": 0.026547,
+      "ci95": [
+        0.01157,
+        0.041622
+      ],
+      "p_value": 0.0008,
+      "significant": true
+    },
+    {
+      "a": "ollama:qwen3:8b (effort=none)",
+      "b": "random(seed=0)",
+      "mean_diff": 0.025677,
+      "ci95": [
+        0.00724,
+        0.044818
+      ],
+      "p_value": 0.0062,
+      "significant": true
+    }
+  ],
+  "v2_validation": {
+    "games_per_arm": 100,
+    "williams_blocks": 25,
+    "trading_on": {
+      "wins": 60,
+      "losses": 40,
+      "pp_per_seat": 10.0,
+      "t": 3.1,
+      "p_value": 0.0049
+    },
+    "trading_off": {
+      "wins": 48,
+      "losses": 52,
+      "pp_per_seat": -2.0,
+      "p_value": 0.425
+    },
+    "did": {
+      "pp_per_seat": 12.0,
+      "p_value": 0.0047
+    }
+  }
+}
