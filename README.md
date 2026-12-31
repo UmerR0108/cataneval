@@ -1,5 +1,7 @@
 # CatanEval (v1 & v2.1)
 
+**[Website: leaderboard, position explorer, and animated game replays](https://umerr0108.github.io/cataneval/)**
+
 **CatanEval v1** is a 300-position Settlers of Catan decision benchmark for LLMs.
 
 Instead of running noisy, expensive full games in v1 (saved for **v2** alongside player-to-player trading), v1 freezes **300 high-signal 4-player Catan positions** across all six decision phases, scores every legal move via **128 fresh paired playouts** with hidden-information redeals, and evaluates models on **Gain Over Random** (unbiased primary metric) and **Cross-Fit Loss** (unbiased loss vs. the best move).
@@ -146,7 +148,7 @@ All v2.1 flags default to **off** so v2.0 commands and manifest hashes remain by
 Export any v2.0 or v2.1 arena run to a self-contained, zero-CDN static HTML viewer (`cataneval export-replay <arena_dir>`) featuring an inline SVG VP-race chart, grouped trade/counter-offer cards, sanitized table-talk bubbles, per-seat filters, and toggleable private scratchpad notes (`--no-notes` strips private notes before publishing).
 
 ### Validation, Matched Pilots & Multi-LLM Showcase
-- **Unit & regression suite:** 57/57 tests passing (`test_cataneval.py`, `test_v2_arena.py`, `test_v21_negotiation.py`, `test_viewer.py`), covering golden v2.0 manifest hashes, Blocker 1 malformed-chat parser defense, sanitizer fuzzing, 4-seat counter swaps, end-to-end affordability-leak invariance, hidden-info note fuzzing, byte-exact prompt resume across move/offer/response/confirm events, per-seat spec overrides, and XSS-safe HTML export.
+- **Unit & regression suite:** 67/67 tests passing (`test_cataneval.py`, `test_v2_arena.py`, `test_v21_negotiation.py`, `test_viewer.py`, `test_web_export.py`), covering golden v2.0 manifest hashes, Blocker 1 malformed-chat parser defense, sanitizer fuzzing, 4-seat counter swaps, end-to-end affordability-leak invariance, hidden-info note fuzzing, byte-exact prompt resume across move/offer/response/confirm events, per-seat spec overrides, and XSS-safe HTML export.
 - **Stress tests:** 1,000 v2.0 `random_trade` games (41,057 swaps) + 200 v2.1 `random_trade` games with `--counter-offers --chat --notes` enabled (6,411 original + 7,418 counter swaps, full responder polling) — **0** card-conservation, negative-hand, or snapshot-replay errors.
 - **100-game matched 2v2 bot baseline (25 Williams blocks, seeds `8500–8524`, `trade_value_fn`×2 vs. `value_fn`×2):**
   - **Trading ON:** `60–40` wins (`+10.0 pp`/seat, `t=+3.10`, **`p=0.0049`**, `+0.43 VP` `p=0.0029`).
