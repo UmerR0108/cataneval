@@ -394,6 +394,13 @@ def validate_policy_cmd(
 @click.option("--blocks", default=1, type=int, help="Number of 4-game Williams-square blocks.")
 @click.option("--start-seed", default=5000, type=int, help="Starting board seed.")
 @click.option("--trading/--no-trading", default=True, help="Enable or disable domestic player trading.")
+@click.option(
+    "--counter-offers/--no-counter-offers",
+    default=False,
+    help="Enable v2.1 single-round counter-offers (requires --trading).",
+)
+@click.option("--chat/--no-chat", default=False, help="Enable v2.1 sanitized table-talk chat.")
+@click.option("--notes/--no-notes", default=False, help="Enable v2.1 private scratchpad notes.")
 @click.option("--max-offers", default=2, type=int, help="Max domestic trade offers per turn.")
 @click.option("--max-cards", default=4, type=int, help="Max cards per side in a domestic trade.")
 @click.option("--max-turns", default=250, type=int, help="Turn safety cap per game.")
@@ -403,10 +410,22 @@ def validate_policy_cmd(
 @click.option("--min-interval-s", default=0.0, type=float, help="Minimum seconds between Gemini calls.")
 @click.option("--allow-unpriced", is_flag=True)
 @click.option(
+    "--ollama-num-ctx",
+    default=None,
+    type=click.IntRange(min=1),
+    help="Explicit Ollama context length (uses native /api/chat when set, e.g. 16384).",
+)
+@click.option(
     "--bot-propose-margin",
     default=15.0,
     type=float,
     help="Minimum heuristic delta for trade_value_fn to propose a trade.",
+)
+@click.option(
+    "--bot-counter-margin",
+    default=12.0,
+    type=float,
+    help="Minimum heuristic delta for trade_value_fn to make a counter-offer (v2.1).",
 )
 @click.option("--max-budget-usd", default=50.0, type=float, help="Pre-call worst-case USD budget cap.")
 @click.option(
@@ -421,6 +440,9 @@ def arena_cmd(
     blocks: int,
     start_seed: int,
     trading: bool,
+    counter_offers: bool,
+    chat: bool,
+    notes: bool,
     max_offers: int,
     max_cards: int,
     max_turns: int,
@@ -429,16 +451,20 @@ def arena_cmd(
     free_tier: bool,
     min_interval_s: float,
     allow_unpriced: bool,
+    ollama_num_ctx: Optional[int],
     bot_propose_margin: float,
+    bot_counter_margin: float,
     max_budget_usd: float,
     out_dir: str,
 ) -> None:
-    """Run CatanEval v2 4-player Williams-square arena blocks with domestic trading."""
+    """Run CatanEval v2.0/v2.1 4-player Williams-square arena blocks."""
     from .arena import run_williams_arena
 
     specs = [s.strip() for s in seats.split(",") if s.strip()]
     if len(specs) != 4:
         raise click.BadParameter("--seats must contain exactly 4 comma-separated agent specs")
+    if counter_offers and not trading:
+        raise click.BadParameter("--counter-offers cannot be enabled with --no-trading")
 
     report = run_williams_arena(
         agent_specs=specs,
@@ -454,16 +480,24 @@ def arena_cmd(
         min_interval_s=min_interval_s,
         allow_unpriced=allow_unpriced,
         bot_propose_margin=bot_propose_margin,
+        bot_counter_margin=bot_counter_margin,
+        enable_counter_offers=counter_offers,
+        enable_chat=chat,
+        enable_notes=notes,
+        ollama_num_ctx=ollama_num_ctx,
         max_budget_usd=max_budget_usd,
         out_dir=Path(out_dir),
         progress_cb=lambda msg: console.print(msg),
     )
     s = report["summary"]
     tag = "" if s["complete"] else f" [PAUSED: {s.get('paused_reason', 'incomplete')}]"
+    flags = f"trading={trading}"
+    if counter_offers or chat or notes:
+        flags += f", counters={counter_offers}, chat={chat}, notes={notes}"
     table = Table(
         title=(
             f"CatanEval v2 Arena ({s['complete_blocks']} complete blocks / "
-            f"{s['complete_games']} games, trading={trading}){tag}"
+            f"{s['complete_games']} games, {flags}){tag}"
         )
     )
     table.add_column("Agent")
@@ -472,21 +506,25 @@ def arena_cmd(
     table.add_column("Mean Place", justify="right")
     table.add_column("Offers/G", justify="right")
     table.add_column("Trades O/P", justify="right")
+    if counter_offers:
+        table.add_column("Ctrs/G", justify="right")
     table.add_column("Calls/G", justify="right")
     table.add_column("Cost $", justify="right")
     for row in s["standings"]:
         se_w = row["block_se_win_rate"]
         win_str = f"{row['win_rate']*100:.1f}% ± {se_w*100:.1f}%" if se_w is not None else f"{row['win_rate']*100:.1f}% (n/a)"
-        table.add_row(
+        cells = [
             row["agent"],
             win_str,
             f"{row['mean_vp']:.2f}",
             f"{row['mean_placement']:.2f}",
             f"{row['offers_per_game']:.1f}",
             f"{row['trades_as_offerer_per_game']:.1f}/{row['trades_as_partner_per_game']:.1f}",
-            f"{row['calls_per_game']:.1f}",
-            f"${row['total_cost_usd']:.3f}",
-        )
+        ]
+        if counter_offers:
+            cells.append(f"{row['counters_per_game']:.1f}")
+        cells.extend([f"{row['calls_per_game']:.1f}", f"${row['total_cost_usd']:.3f}"])
+        table.add_row(*cells)
     console.print(table)
     console.print(
         f"Summary: completed_games={s['all_completed_games']}, partial_in_progress={s['partial_games_in_progress']}, "

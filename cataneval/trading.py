@@ -1,4 +1,4 @@
-"""External domestic trading engine, strict validation, and trade-aware bot for CatanEval v2.
+"""External domestic trading engine, strict validation, sanitization, and trade-aware bot for CatanEval v2.0/v2.1.
 
 Bypasses Catanatron 3.3.0's buggy OFFER_TRADE / ACCEPT_TRADE / REJECT_TRADE state machine
 (which asks offerers in seats 1-3 to decide their own trades and fails to validate hands).
@@ -9,6 +9,8 @@ Negotiation runs cleanly in `TradeSession`; only accepted swaps commit to Catana
 from __future__ import annotations
 
 import random
+import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -29,6 +31,72 @@ MAX_CARDS_PER_SIDE_DEFAULT = 4
 MAX_OFFERS_PER_TURN_DEFAULT = 2
 BOT_PROPOSE_MARGIN_DEFAULT = 15.0
 BOT_ACCEPT_MARGIN_DEFAULT = 1.5
+BOT_COUNTER_MARGIN_DEFAULT = 12.0
+MAX_CHAT_LEN = 160
+MAX_NOTE_LEN = 500
+TRADE_LEDGER_WINDOW = 15
+TABLE_TALK_WINDOW = 20
+
+_STRIP_DELIMS_RE = re.compile(r"[<>{}`]")
+_COLLAPSE_EQ_RE = re.compile(r"=+")
+_COLLAPSE_WS_RE = re.compile(r"\s+")
+
+
+def _sanitize_untrusted_text(raw: Any, max_len: int) -> Tuple[str, bool]:
+    """Sanitize untrusted chat/note text strictly and idempotently.
+
+    Order prevents reconstructed delimiters (e.g. ``=`==`` -> ``===``):
+      1. NFKC normalization
+      2. Replace CR/LF/TAB with space and remove Unicode Cc/Cf/Cs control, zero-width & bidi chars
+      3. Strip `<`, `>`, `{`, `}`, and backticks
+      4. Collapse runs of `=` into a single `=`
+      5. Collapse whitespace
+      6. Cap length last
+
+    Returns `(sanitized_text, dropped_invalid)`.
+    """
+    if raw is None:
+        return ("", False)
+    if not isinstance(raw, str):
+        return ("", True)
+    s = unicodedata.normalize("NFKC", raw)
+    out_chars: List[str] = []
+    for ch in s:
+        if ch in ("\r", "\n", "\t"):
+            out_chars.append(" ")
+            continue
+        if ord(ch) == 127:
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Cf", "Cs"):
+            continue
+        out_chars.append(ch)
+    s = "".join(out_chars)
+    s = _STRIP_DELIMS_RE.sub("", s)
+    s = _COLLAPSE_EQ_RE.sub("=", s)
+    s = _COLLAPSE_WS_RE.sub(" ", s).strip()
+    if len(s) > max_len:
+        s = s[:max_len].rstrip()
+    return (s, False)
+
+
+def sanitize_table_talk(raw: Any, max_len: int = MAX_CHAT_LEN) -> Tuple[str, bool]:
+    """Sanitize an optional public table-talk message (max 160 chars)."""
+    return _sanitize_untrusted_text(raw, max_len=max_len)
+
+
+def sanitize_private_note(raw: Any, max_len: int = MAX_NOTE_LEN) -> Tuple[Optional[str], bool]:
+    """Sanitize an optional private scratchpad note (max 500 chars).
+
+    Returns `(None, False)` when omitted, `(None, True)` when non-string/invalid,
+    or `(sanitized_str, False)` when valid (including empty string to clear notes).
+    """
+    if raw is None:
+        return (None, False)
+    if not isinstance(raw, str):
+        return (None, True)
+    cleaned, _ = _sanitize_untrusted_text(raw, max_len=max_len)
+    return (cleaned, False)
 
 
 @dataclass(frozen=True)
@@ -38,7 +106,7 @@ class TradeOffer:
     offerer: Color
     give: Tuple[int, int, int, int, int]  # (WOOD, BRICK, SHEEP, WHEAT, ORE)
     ask: Tuple[int, int, int, int, int]
-    message: str = ""  # reserved for v2.1 table talk (empty in v2.0 offer-only)
+    message: str = ""
 
     def as_10_tuple(self) -> Tuple[int, ...]:
         return (*self.give, *self.ask)
@@ -59,20 +127,34 @@ class TradeOffer:
 
 @dataclass(frozen=True)
 class TradeResponse:
-    """One opponent's response to a TradeOffer (schema reserves 'counter' for v2.1)."""
+    """One opponent's response to a TradeOffer (`accept` | `reject` | `counter`).
+
+    For `decision == 'counter'`, `counter_give` is what the RESPONDER gives and
+    `counter_ask` is what the RESPONDER asks from the original offerer.
+    """
 
     responder: Color
-    decision: str  # "accept" | "reject" | "counter" (v2.1)
-    auto_rejected: bool = False  # True if silently rejected because responder couldn't afford ask
+    decision: str  # "accept" | "reject" | "counter"
+    auto_rejected: bool = False  # True if silently rejected when both chat & counters are off
     message: str = ""
+    counter_give: Optional[Tuple[int, int, int, int, int]] = None
+    counter_ask: Optional[Tuple[int, int, int, int, int]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "responder": self.responder.value,
             "decision": self.decision,
             "auto_rejected": self.auto_rejected,
             "message": self.message,
         }
+        if self.decision == "counter" and self.counter_give is not None and self.counter_ask is not None:
+            d["counter_give"] = {
+                res: self.counter_give[i] for i, res in enumerate(RESOURCES) if self.counter_give[i] > 0
+            }
+            d["counter_ask"] = {
+                res: self.counter_ask[i] for i, res in enumerate(RESOURCES) if self.counter_ask[i] > 0
+            }
+        return d
 
 
 @dataclass
@@ -82,24 +164,62 @@ class TradeRecord:
     turn: int
     offer: TradeOffer
     responses: List[TradeResponse] = field(default_factory=list)
-    partner: Optional[Color] = None  # None if rejected by all or cancelled by offerer
+    partner: Optional[Color] = None  # None if rejected by all or no deal
     status: str = "pending"  # "completed" | "rejected_all" | "cancelled"
+    resolution: str = "rejected_all"  # "original" | "counter" | "cancel" | "rejected_all"
+    executed_give: Optional[Tuple[int, int, int, int, int]] = None  # from offerer perspective
+    executed_ask: Optional[Tuple[int, int, int, int, int]] = None  # from offerer perspective
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "turn": self.turn,
             "offer": self.offer.to_dict(),
             "responses": [r.to_dict() for r in self.responses],
             "partner": self.partner.value if self.partner is not None else None,
             "status": self.status,
+            "resolution": self.resolution,
         }
+        if self.executed_give is not None and self.executed_ask is not None:
+            d["executed_give"] = {
+                res: self.executed_give[i] for i, res in enumerate(RESOURCES) if self.executed_give[i] > 0
+            }
+            d["executed_ask"] = {
+                res: self.executed_ask[i] for i, res in enumerate(RESOURCES) if self.executed_ask[i] > 0
+            }
+        return d
 
     def public_summary(self) -> str:
-        """Public-only summary line (never reveals auto_rejected vs voluntary reject)."""
+        """Public-only summary line.
+
+        NEVER reveals auto_rejected vs voluntary reject, and NEVER distinguishes
+        skipped confirm (unaffordable counter) from cancelled confirm (no offerer-hand leak).
+        """
         offer_txt = self.offer.describe()
         if self.status == "completed" and self.partner is not None:
+            if (
+                self.resolution == "counter"
+                and self.executed_give is not None
+                and self.executed_ask is not None
+            ):
+                return (
+                    f"T{self.turn}: {offer_txt} -> COUNTERED & COMPLETED with {self.partner.value} "
+                    f"({self.offer.offerer.value} gave {format_resource_counts(self.executed_give)} "
+                    f"for {format_resource_counts(self.executed_ask)})"
+                )
             return f"T{self.turn}: {offer_txt} -> ACCEPTED & CONFIRMED with {self.partner.value}"
+
         acc = [r.responder.value for r in self.responses if r.decision == "accept"]
+        ctrs = [
+            f"{r.responder.value} (gives {format_resource_counts(r.counter_give)} for {format_resource_counts(r.counter_ask)})"
+            for r in self.responses
+            if r.decision == "counter" and r.counter_give is not None and r.counter_ask is not None
+        ]
+        if ctrs:
+            parts: List[str] = []
+            if acc:
+                parts.append(f"accepted by [{', '.join(acc)}]")
+            parts.append(f"countered by [{'; '.join(ctrs)}]")
+            return f"T{self.turn}: {offer_txt} -> {', '.join(parts)}; NO DEAL"
         if self.status == "cancelled":
             return f"T{self.turn}: {offer_txt} -> accepted by [{', '.join(acc)}], CANCELLED by {self.offer.offerer.value}"
         return f"T{self.turn}: {offer_txt} -> REJECTED by all"
@@ -148,7 +268,6 @@ def can_offer_domestic_trade(
         return False
     if player_num_resource_cards(state, active) <= 0:
         return False
-    # At least one opponent must hold >= 1 card (public count).
     return any(
         player_num_resource_cards(state, c) > 0 for c in state.colors if c != active
     )
@@ -199,7 +318,6 @@ def validate_trade_offer(
     if not player_resource_freqdeck_contains(state, offerer, list(give)):
         return False, "You do not hold all the resources you offered to give."
 
-    # Only check public total card counts of opponents (never which resources they hold!).
     max_opp_cards = max(
         (player_num_resource_cards(state, c) for c in state.colors if c != offerer),
         default=0,
@@ -214,9 +332,69 @@ def validate_trade_offer(
     return True, ""
 
 
+def validate_counter_offer(
+    game: Game,
+    offer: TradeOffer,
+    responder: Color,
+    counter_give: Sequence[int],
+    counter_ask: Sequence[int],
+    max_cards_per_side: int = MAX_CARDS_PER_SIDE_DEFAULT,
+    prior_counters_since_hand_change: Optional[set[Tuple[int, ...]]] = None,
+) -> Tuple[bool, str]:
+    """Validate a responder's counter-offer without ever checking the offerer's private hand.
+
+    Direction is strictly from `responder`'s perspective:
+      - `counter_give`: resources `responder` gives to `offer.offerer`
+      - `counter_ask`: resources `responder` asks from `offer.offerer`
+    """
+    state = game.state
+    if responder == offer.offerer or responder not in state.colors:
+        return False, "Invalid counter-offer responder."
+    if state.current_color() != offer.offerer or state.current_prompt != ActionPrompt.PLAY_TURN:
+        return False, "Counter-offers are only valid during an active trade on the offerer's turn."
+
+    if len(counter_give) != 5 or len(counter_ask) != 5:
+        return False, "Counter-offer must specify counts for all 5 resources."
+    if any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in (*counter_give, *counter_ask)):
+        return False, "Counter-offer counts must be non-negative integers."
+
+    give_sum = sum(counter_give)
+    ask_sum = sum(counter_ask)
+    if give_sum < 1 or ask_sum < 1:
+        return False, "Both give and ask sides must include at least 1 card."
+    if give_sum > max_cards_per_side or ask_sum > max_cards_per_side:
+        return False, f"Each side of a counter-offer is capped at {max_cards_per_side} cards."
+
+    for i in range(5):
+        if counter_give[i] > 0 and counter_ask[i] > 0:
+            return False, f"Cannot both give and ask for {RESOURCES[i]} in the same counter-offer."
+
+    if tuple(counter_give) == tuple(offer.ask) and tuple(counter_ask) == tuple(offer.give):
+        return False, "Counter-offer matches the original offer; use action 'accept' instead."
+
+    if not player_resource_freqdeck_contains(state, responder, list(counter_give)):
+        return False, "You do not hold all the resources you offered to give in your counter-offer."
+
+    # Only check public total card count of the offerer (never leak offerer's private hand!).
+    offerer_cards = player_num_resource_cards(state, offer.offerer)
+    if offerer_cards < ask_sum:
+        return False, f"{offer.offerer.value} only holds {offerer_cards} total resource card(s)."
+
+    counter_key = tuple(counter_give) + tuple(counter_ask)
+    if prior_counters_since_hand_change is not None and counter_key in prior_counters_since_hand_change:
+        return False, "Duplicate identical counter-offer in the same turn before hands changed."
+
+    return True, ""
+
+
 def responder_can_afford(game: Game, responder: Color, ask: Sequence[int]) -> bool:
     """Return True if `responder` holds all cards in `ask`."""
     return player_resource_freqdeck_contains(game.state, responder, list(ask))
+
+
+def offerer_can_afford_counter(game: Game, offerer: Color, counter_ask: Sequence[int]) -> bool:
+    """Return True if `offerer` holds all cards requested by a responder's counter-offer."""
+    return player_resource_freqdeck_contains(game.state, offerer, list(counter_ask))
 
 
 def commit_domestic_trade(game: Game, offer: TradeOffer, partner: Color) -> ActionRecord:
@@ -251,6 +429,37 @@ def commit_domestic_trade(game: Game, offer: TradeOffer, partner: Color) -> Acti
     return rec
 
 
+def execute_counter_swap(
+    game: Game,
+    offerer: Color,
+    responder: Color,
+    counter_give: Sequence[int],
+    counter_ask: Sequence[int],
+) -> ActionRecord:
+    """Commit an accepted counter-offer cleanly from offerer's perspective.
+
+    `counter_give` is what `responder` gives; `counter_ask` is what `offerer` gives.
+    """
+    executed_offer = TradeOffer(
+        offerer=offerer,
+        give=(
+            int(counter_ask[0]),
+            int(counter_ask[1]),
+            int(counter_ask[2]),
+            int(counter_ask[3]),
+            int(counter_ask[4]),
+        ),
+        ask=(
+            int(counter_give[0]),
+            int(counter_give[1]),
+            int(counter_give[2]),
+            int(counter_give[3]),
+            int(counter_give[4]),
+        ),
+    )
+    return commit_domestic_trade(game, executed_offer, responder)
+
+
 def _total_resource_conservation(game: Game) -> Tuple[int, int, int, int, int]:
     """Sum bank + all players' hands for each of the 5 resources (always 19 each in base Catan)."""
     state = game.state
@@ -272,16 +481,18 @@ def verify_game_invariants(game: Game) -> None:
 
 
 class TradeValueFunctionBot:
-    """Trade-aware heuristic baseline for v2 bot dry runs and mixed LLM/bot tables.
+    """Trade-aware heuristic baseline for v2.0/v2.1 bot dry runs and mixed LLM/bot tables.
 
     Fixes Catanatron's ValueFunctionPlayer trade blind spot without peeking at opponents' hands
     for trade decisions (note: underlying ValueFunctionPlayer still simulates Monopoly on game state):
       - Evaluates ACCEPT by simulating the completed swap on `game.copy()` (own hand only).
       - Enforces card-ratio guard (`max_give_ratio`) so it can't be exploited 4-for-1.
       - Refuses to trade with any partner at `>= leader_vp_block` (default 8) visible VP,
-        and stops proposing once it reaches `>= leader_vp_block` visible VP itself.
-      - Proposes 1:1 (or 2:1 when holding >= 6 cards) offers whose heuristic value delta
-        exceeds `propose_margin` (default 15.0, keeping offer volume realistic for LLM tables).
+        and stops proposing/countering once at `>= leader_vp_block` visible VP.
+      - Proposes 1:1 (or 2:1 when holding >= 6 cards) offers whose heuristic delta exceeds
+        `propose_margin` (default 15.0).
+      - Optionally counter-offers (v2.1) using `counter_margin` (default 12.0), asking only for
+        resources the offerer publicly just offered in `offer.give`.
     """
 
     def __init__(
@@ -289,16 +500,20 @@ class TradeValueFunctionBot:
         value_fn: str = "base",
         accept_margin: float = BOT_ACCEPT_MARGIN_DEFAULT,
         propose_margin: float = BOT_PROPOSE_MARGIN_DEFAULT,
+        counter_margin: float = BOT_COUNTER_MARGIN_DEFAULT,
         max_give_ratio: float = 2.0,
         leader_vp_block: int = 8,
         propose_trades: bool = True,
+        allow_counters: bool = True,
     ) -> None:
         self.value_fn_name = value_fn
         self.accept_margin = accept_margin
         self.propose_margin = propose_margin
+        self.counter_margin = counter_margin
         self.max_give_ratio = max_give_ratio
         self.leader_vp_block = leader_vp_block
         self.propose_trades = propose_trades
+        self.allow_counters = allow_counters
         self._vf = get_value_fn("contender_fn" if value_fn == "contender" else "base_fn", None)
 
     def _partner_visible_vp(self, game: Game, color: Color) -> int:
@@ -330,13 +545,68 @@ class TradeValueFunctionBot:
             return "reject"
         if self._partner_visible_vp(game, offer.offerer) >= self.leader_vp_block:
             return "reject"
-        # Responder gives `offer.ask` and receives `offer.give`.
         give_cnt = sum(offer.ask)
         get_cnt = sum(offer.give)
         if give_cnt > get_cnt * self.max_give_ratio:
             return "reject"
         delta = self._eval_swap_delta(game, responder, give_me=offer.ask, get_me=offer.give)
         return "accept" if delta >= self.accept_margin else "reject"
+
+    def decide_trade_response_with_counter(
+        self,
+        game: Game,
+        responder: Color,
+        offer: TradeOffer,
+        allow_counter: bool = False,
+        max_cards_per_side: int = MAX_CARDS_PER_SIDE_DEFAULT,
+        prior_counters: Optional[set[Tuple[int, ...]]] = None,
+    ) -> Tuple[str, Optional[Tuple[int, int, int, int, int]], Optional[Tuple[int, int, int, int, int]]]:
+        """Return `(decision, counter_give, counter_ask)` for v2.1 responders.
+
+        Only asks for 1 card of a resource the offerer publicly offered in `offer.give`
+        (zero peeking at offerer's private hand).
+        """
+        if self.decide_trade_response(game, responder, offer) == "accept":
+            return ("accept", None, None)
+        if not allow_counter or not self.allow_counters:
+            return ("reject", None, None)
+        if self._partner_visible_vp(game, offer.offerer) >= self.leader_vp_block:
+            return ("reject", None, None)
+        if self._partner_visible_vp(game, responder) >= self.leader_vp_block:
+            return ("reject", None, None)
+
+        hand = get_player_freqdeck(game.state, responder)
+        offered_idxs = [i for i in range(5) if offer.give[i] > 0]
+        if not offered_idxs:
+            return ("reject", None, None)
+
+        best_pair: Optional[Tuple[Tuple[int, int, int, int, int], Tuple[int, int, int, int, int]]] = None
+        best_delta = self.counter_margin
+        for a_idx in offered_idxs:
+            c_ask = tuple(1 if i == a_idx else 0 for i in range(5))
+            for g_idx in range(5):
+                if g_idx == a_idx or hand[g_idx] <= 0:
+                    continue
+                c_give = tuple(1 if i == g_idx else 0 for i in range(5))
+                ok, _ = validate_counter_offer(
+                    game,
+                    offer,
+                    responder,
+                    c_give,
+                    c_ask,
+                    max_cards_per_side=max_cards_per_side,
+                    prior_counters_since_hand_change=prior_counters,
+                )
+                if not ok:
+                    continue
+                delta = self._eval_swap_delta(game, responder, give_me=c_give, get_me=c_ask)
+                if delta > best_delta:
+                    best_delta = delta
+                    best_pair = (c_give, c_ask)
+
+        if best_pair is not None:
+            return ("counter", best_pair[0], best_pair[1])
+        return ("reject", None, None)
 
     def decide_trade_confirm(
         self,
@@ -354,9 +624,52 @@ class TradeValueFunctionBot:
         delta = self._eval_swap_delta(game, offerer, give_me=offer.give, get_me=offer.ask)
         if delta < self.accept_margin * 0.5:
             return None
-        # Prefer trading with the opponent with the fewest visible VPs (anti-kingmaking).
         eligible.sort(key=lambda c: (self._partner_visible_vp(game, c), c.value))
         return eligible[0]
+
+    def decide_trade_confirm_with_counters(
+        self,
+        game: Game,
+        offerer: Color,
+        offer: TradeOffer,
+        acceptors: Sequence[Color],
+        affordable_counters: Sequence[TradeResponse],
+    ) -> Tuple[str, Optional[Color]]:
+        """Choose between best original acceptor, best affordable counter, or cancel.
+
+        Returns `('original', partner) | ('counter', partner) | ('cancel', None)`.
+        """
+        best_choice: Tuple[str, Optional[Color]] = ("cancel", None)
+        best_key: Tuple[float, int, str] = (self.accept_margin * 0.5 - 1e-9, -999, "")
+
+        # 1. Original offer acceptors
+        orig_partner = self.decide_trade_confirm(game, offerer, offer, acceptors)
+        if orig_partner is not None:
+            orig_delta = self._eval_swap_delta(game, offerer, give_me=offer.give, get_me=offer.ask)
+            cand_key = (orig_delta, -self._partner_visible_vp(game, orig_partner), orig_partner.value)
+            if cand_key > best_key:
+                best_key = cand_key
+                best_choice = ("original", orig_partner)
+
+        # 2. Affordable counter-offers (offerer gives counter_ask and receives counter_give)
+        for resp in affordable_counters:
+            if resp.counter_give is None or resp.counter_ask is None:
+                continue
+            if self._partner_visible_vp(game, resp.responder) >= self.leader_vp_block:
+                continue
+            give_cnt = sum(resp.counter_ask)
+            get_cnt = sum(resp.counter_give)
+            if give_cnt > get_cnt * self.max_give_ratio:
+                continue
+            delta = self._eval_swap_delta(game, offerer, give_me=resp.counter_ask, get_me=resp.counter_give)
+            if delta < self.accept_margin * 0.5:
+                continue
+            cand_key = (delta, -self._partner_visible_vp(game, resp.responder), resp.responder.value)
+            if cand_key > best_key:
+                best_key = cand_key
+                best_choice = ("counter", resp.responder)
+
+        return best_choice
 
     def maybe_propose_trade(
         self,
@@ -375,7 +688,6 @@ class TradeValueFunctionBot:
             return None
         if not can_offer_domestic_trade(game, offers_this_turn, max_offers_per_turn):
             return None
-        # Avoid proposing spam when already at leader_vp_block (other bots refuse anyway).
         if self._partner_visible_vp(game, color) >= self.leader_vp_block:
             return None
 
@@ -383,7 +695,6 @@ class TradeValueFunctionBot:
         best_offer: Optional[TradeOffer] = None
         best_delta = self.propose_margin
 
-        # Check 1:1 offers across resources we hold vs resources we want.
         for g_idx in range(5):
             if hand[g_idx] <= 0:
                 continue
@@ -409,7 +720,6 @@ class TradeValueFunctionBot:
                     best_delta = delta
                     best_offer = TradeOffer(offerer=color, give=give, ask=ask)
 
-        # If holding >= 6 cards, cap >= 2, and no strong 1:1 found, consider giving 2 excess for 1 needed.
         if best_offer is None and sum(hand) >= 6 and max_cards_per_side >= 2:
             for g_idx in range(5):
                 if hand[g_idx] < 2:
@@ -510,4 +820,41 @@ def random_valid_trade_offer(
         )
         if ok:
             return TradeOffer(offerer=color, give=give, ask=ask)
+    return None
+
+
+def random_valid_counter_offer(
+    game: Game,
+    offer: TradeOffer,
+    responder: Color,
+    rng: random.Random,
+    prior_counters: set[Tuple[int, ...]],
+    max_cards_per_side: int = MAX_CARDS_PER_SIDE_DEFAULT,
+) -> Optional[Tuple[Tuple[int, int, int, int, int], Tuple[int, int, int, int, int]]]:
+    """Generate a random legal counter-offer from `responder` (for stress-testing invariants)."""
+    hand = get_player_freqdeck(game.state, responder)
+    held_idxs = [i for i in range(5) if hand[i] > 0]
+    offerer_cards = player_num_resource_cards(game.state, offer.offerer)
+    if not held_idxs or offerer_cards <= 0:
+        return None
+
+    for _ in range(20):
+        g_idx = rng.choice(held_idxs)
+        other_idxs = [i for i in range(5) if i != g_idx]
+        a_idx = rng.choice(other_idxs)
+        g_qty = rng.randint(1, min(hand[g_idx], max_cards_per_side))
+        a_qty = rng.randint(1, min(offerer_cards, max_cards_per_side))
+        c_give = tuple(g_qty if i == g_idx else 0 for i in range(5))
+        c_ask = tuple(a_qty if i == a_idx else 0 for i in range(5))
+        ok, _ = validate_counter_offer(
+            game,
+            offer,
+            responder,
+            c_give,
+            c_ask,
+            max_cards_per_side=max_cards_per_side,
+            prior_counters_since_hand_change=prior_counters,
+        )
+        if ok:
+            return (c_give, c_ask)
     return None

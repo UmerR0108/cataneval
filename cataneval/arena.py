@@ -1,4 +1,4 @@
-"""Full 4-player CatanEval v2 Arena: Williams blocks, external TradeSession, batched discards, decision-level resume."""
+"""Full 4-player CatanEval v2.0/v2.1 Arena: Williams blocks, external TradeSession, counters, chat, private notes, decision-level resume."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from catanatron.players import ValueFunctionPlayer
 from catanatron.state_functions import (
     get_player_freqdeck,
     player_key,
+    player_num_resource_cards,
     player_resource_freqdeck_contains,
 )
 
@@ -54,21 +55,31 @@ from .replay import (
 )
 from .scorer import DEFAULT_DICE_LIST_LENGTH, _choose_steal_resource, generate_dice_stream
 from .trading import (
+    BOT_COUNTER_MARGIN_DEFAULT,
     BOT_PROPOSE_MARGIN_DEFAULT,
     MAX_CARDS_PER_SIDE_DEFAULT,
+    MAX_CHAT_LEN,
+    MAX_NOTE_LEN,
     MAX_OFFERS_PER_TURN_DEFAULT,
+    TABLE_TALK_WINDOW,
+    TRADE_LEDGER_WINDOW,
     TradeOffer,
     TradeRecord,
     TradeResponse,
     TradeValueFunctionBot,
     can_offer_domestic_trade,
     commit_domestic_trade,
+    execute_counter_swap,
+    offerer_can_afford_counter,
+    random_valid_counter_offer,
     random_valid_trade_offer,
     responder_can_afford,
+    validate_counter_offer,
     validate_trade_offer,
     verify_game_invariants,
 )
 from .v2_prompts import (
+    V2_FEATURE_PROMPT_VERSION,
     V2_PROMPT_VERSION,
     build_batched_discard_prompt,
     build_trade_confirm_prompt,
@@ -132,11 +143,7 @@ def create_fixed_seat_game(
     friendly_robber: bool = False,
     player_cls: type = ValueFunctionPlayer,
 ) -> Game:
-    """Create a deterministic 4-player Game with exact fixed seating order SEAT_COLORS.
-
-    Inverts Catanatron `State.__init__`'s internal `self.random.sample(players, 4)` so the map,
-    dev deck, and RNG match `seed` while `game.state.colors == (RED, BLUE, ORANGE, WHITE)` ALWAYS.
-    """
+    """Create a deterministic 4-player Game with exact fixed seating order SEAT_COLORS."""
     probe_rng = random.Random(seed)
     perm = probe_rng.sample([0, 1, 2, 3], 4)
     pre_colors: List[Optional[Color]] = [None, None, None, None]
@@ -292,6 +299,33 @@ def _call_llm_agent(agent: BaseAgent, sys_prompt: str, user_prompt: str) -> LLMC
         )
 
     if isinstance(agent, OpenAICompatibleAgent):
+        # Native Ollama `/api/chat` path when `--ollama-num-ctx` is explicitly set.
+        if agent.provider_label == "ollama" and getattr(agent, "ollama_num_ctx", None) is not None:
+            url, headers, payload = agent.build_ollama_native_request(sys_prompt, user_prompt)
+            try:
+                data = _http_post_json(url, headers, payload, timeout_s=180.0)
+            except QuotaExhaustedError:
+                raise
+            except Exception as exc:
+                raise ArenaAPIError(f"Ollama native /api/chat error: {exc}") from exc
+            dt = time.perf_counter() - t0
+            msg = data.get("message") or {}
+            text = msg.get("content") or ""
+            stop = str(data.get("done_reason") or "")
+            in_tok = int(data.get("prompt_eval_count") or 0)
+            out_tok = int(data.get("eval_count") or 0)
+            cost = _estimate_cost(in_tok, out_tok, agent.input_cost_per_m, agent.output_cost_per_m)
+            return LLMCallResult(
+                text=text,
+                stop_reason=stop,
+                resolved_model=str(data.get("model") or agent.model),
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                thinking_tokens=0,
+                latency_s=dt,
+                estimated_cost_usd=cost,
+            )
+
         payload = agent.build_payload(sys_prompt, user_prompt)
         headers = {"Content-Type": "application/json"}
         if agent.api_key:
@@ -367,7 +401,6 @@ def _worst_case_call_cost(agent: BaseAgent, prompt_chars: int) -> float:
     in_p = float(getattr(agent, "input_cost_per_m", 0.0))
     out_p = float(getattr(agent, "output_cost_per_m", 0.0))
     max_tok = int(getattr(agent, "max_tokens", 4096))
-    # Use chars // 2 (conservative even for number-dense board/coordinate prompts).
     est_in = max(500, prompt_chars // 2)
     return _estimate_cost(est_in, max_tok, in_p, out_p)
 
@@ -428,6 +461,39 @@ def _append_log(path: Optional[Path], entry: Dict[str, Any]) -> None:
         os.fsync(f.fileno())
 
 
+def _public_move_event_label(action: Action) -> str:
+    """Coarse public event label derived ONLY from ActionType (never ActionRecord.result)."""
+    mapping = {
+        ActionType.BUILD_SETTLEMENT: "build_settlement",
+        ActionType.BUILD_CITY: "build_city",
+        ActionType.BUILD_ROAD: "build_road",
+        ActionType.BUY_DEVELOPMENT_CARD: "buy_dev_card",
+        ActionType.PLAY_KNIGHT_CARD: "play_knight",
+        ActionType.PLAY_MONOPOLY: "play_monopoly",
+        ActionType.PLAY_YEAR_OF_PLENTY: "play_year_of_plenty",
+        ActionType.PLAY_ROAD_BUILDING: "play_road_building",
+        ActionType.MOVE_ROBBER: "move_robber",
+        ActionType.MARITIME_TRADE: "maritime_trade",
+        ActionType.END_TURN: "end_turn",
+        ActionType.ROLL: "roll",
+    }
+    return mapping.get(action.action_type, "move")
+
+
+def _format_table_talk_lines(table_talk: Sequence[Dict[str, Any]]) -> List[str]:
+    return [
+        json.dumps(
+            {
+                "turn": t["turn"],
+                "speaker": t["speaker"],
+                "event": t["event"],
+                "msg": t["msg"],
+            }
+        )
+        for t in table_talk[-TABLE_TALK_WINDOW:]
+    ]
+
+
 class CallBudgetTracker:
     """Thread-safe pre-call worst-case budget reservation + immediate per-call audit ledger."""
 
@@ -475,7 +541,7 @@ class CallBudgetTracker:
 
 
 class SeatPlayer:
-    """Uniform v2 Arena interface implemented by both fast bots and LLM adapters."""
+    """Uniform v2.0/v2.1 Arena interface implemented by both fast bots and LLM adapters."""
 
     def __init__(self, spec: str, seat_label: Optional[str] = None) -> None:
         self.spec = spec
@@ -496,7 +562,11 @@ class SeatPlayer:
         rng: random.Random,
         tracker: CallBudgetTracker,
         step_num: int,
-    ) -> Tuple[str, Any, Dict[str, Any]]:
+        table_talk: Sequence[Dict[str, Any]] = (),
+        private_note: Optional[str] = None,
+        allow_move_chat: bool = False,
+    ) -> Tuple[str, Any, Dict[str, Any], str, Optional[str]]:
+        """Return `(kind, payload, tel, message, note)`."""
         raise NotImplementedError
 
     def choose_trade_response(
@@ -508,7 +578,14 @@ class SeatPlayer:
         rng: random.Random,
         tracker: CallBudgetTracker,
         step_num: int,
-    ) -> Tuple[str, Dict[str, Any]]:
+        can_afford_original: bool = True,
+        allow_counter: bool = False,
+        max_cards_per_side: int = MAX_CARDS_PER_SIDE_DEFAULT,
+        prior_counters: Optional[set[Tuple[int, ...]]] = None,
+        table_talk: Sequence[Dict[str, Any]] = (),
+        private_note: Optional[str] = None,
+    ) -> Tuple[str, Optional[Tuple[int, int, int, int, int]], Optional[Tuple[int, int, int, int, int]], Dict[str, Any], str, Optional[str]]:
+        """Return `(decision, counter_give, counter_ask, tel, message, note)`."""
         raise NotImplementedError
 
     def choose_trade_confirm(
@@ -521,7 +598,13 @@ class SeatPlayer:
         rng: random.Random,
         tracker: CallBudgetTracker,
         step_num: int,
-    ) -> Tuple[Optional[Color], Dict[str, Any]]:
+        affordable_counters: Sequence[TradeResponse] = (),
+        unaffordable_counters: Sequence[TradeResponse] = (),
+        responder_messages: Optional[Dict[Color, str]] = None,
+        table_talk: Sequence[Dict[str, Any]] = (),
+        private_note: Optional[str] = None,
+    ) -> Tuple[str, Optional[Color], Dict[str, Any], str, Optional[str]]:
+        """Return `(resolution='original'|'counter'|'cancel', partner, tel, message, note)`."""
         raise NotImplementedError
 
     def choose_batched_discard(
@@ -533,7 +616,10 @@ class SeatPlayer:
         rng: random.Random,
         tracker: CallBudgetTracker,
         step_num: int,
-    ) -> Tuple[Tuple[int, int, int, int, int], Dict[str, Any]]:
+        table_talk: Sequence[Dict[str, Any]] = (),
+        private_note: Optional[str] = None,
+    ) -> Tuple[Tuple[int, int, int, int, int], Dict[str, Any], Optional[str]]:
+        """Return `(discard_5tuple, tel, note)`."""
         raise NotImplementedError
 
 
@@ -545,6 +631,7 @@ class BotSeatPlayer(SeatPlayer):
         spec: str,
         seat_label: Optional[str] = None,
         propose_margin: float = BOT_PROPOSE_MARGIN_DEFAULT,
+        counter_margin: float = BOT_COUNTER_MARGIN_DEFAULT,
     ) -> None:
         super().__init__(spec=spec, seat_label=seat_label)
         self.mode = spec
@@ -554,13 +641,18 @@ class BotSeatPlayer(SeatPlayer):
             self._trade_bot = TradeValueFunctionBot(
                 value_fn=self._vf_name,
                 propose_margin=propose_margin,
+                counter_margin=counter_margin,
                 propose_trades=True,
+                allow_counters=True,
             )
         elif spec.startswith("value_fn"):
+            # Plain value_fn never proposes AND never counters (keeps baseline clean).
             self._trade_bot = TradeValueFunctionBot(
                 value_fn=self._vf_name,
                 propose_margin=propose_margin,
+                counter_margin=counter_margin,
                 propose_trades=False,
+                allow_counters=False,
             )
 
     def _vf_choose_move(
@@ -587,9 +679,12 @@ class BotSeatPlayer(SeatPlayer):
         rng,
         tracker,
         step_num,
+        table_talk=(),
+        private_note=None,
+        allow_move_chat=False,
     ):
         if self.mode == "first_legal":
-            return ("move", ordered_actions[0], {"calls": 0})
+            return ("move", ordered_actions[0], {"calls": 0}, "", None)
 
         if self.mode == "random_trade" and can_trade and rng.random() < 0.35:
             offer = random_valid_trade_offer(
@@ -602,7 +697,7 @@ class BotSeatPlayer(SeatPlayer):
                 max_cards_per_side=max_cards_per_side,
             )
             if offer is not None:
-                return ("trade", offer, {"calls": 0})
+                return ("trade", offer, {"calls": 0}, "", None)
 
         if self.mode.startswith("trade_value_fn") and can_trade and self._trade_bot is not None:
             offer = self._trade_bot.maybe_propose_trade(
@@ -614,36 +709,110 @@ class BotSeatPlayer(SeatPlayer):
                 max_cards_per_side=max_cards_per_side,
             )
             if offer is not None:
-                return ("trade", offer, {"calls": 0})
+                return ("trade", offer, {"calls": 0}, "", None)
 
         if self.mode in ("random", "random_trade"):
-            return ("move", rng.choice(list(ordered_actions)), {"calls": 0})
+            return ("move", rng.choice(list(ordered_actions)), {"calls": 0}, "", None)
 
-        return ("move", self._vf_choose_move(game, color, ordered_actions, rng), {"calls": 0})
+        return ("move", self._vf_choose_move(game, color, ordered_actions, rng), {"calls": 0}, "", None)
 
-    def choose_trade_response(self, game, responder, offer, trade_ledger, rng, tracker, step_num):
-        if not responder_can_afford(game, responder, offer.ask):
-            return ("reject", {"calls": 0})
+    def choose_trade_response(
+        self,
+        game,
+        responder,
+        offer,
+        trade_ledger,
+        rng,
+        tracker,
+        step_num,
+        can_afford_original=True,
+        allow_counter=False,
+        max_cards_per_side=MAX_CARDS_PER_SIDE_DEFAULT,
+        prior_counters=None,
+        table_talk=(),
+        private_note=None,
+    ):
         if self.mode == "first_legal":
-            return ("reject", {"calls": 0})
-        if self.mode in ("random", "random_trade"):
-            return ("accept" if rng.random() < 0.5 else "reject", {"calls": 0})
+            return ("reject", None, None, {"calls": 0}, "", None)
+        if self.mode == "random_trade":
+            accept_prob = 0.45 if allow_counter else 0.5
+            if can_afford_original and rng.random() < accept_prob:
+                return ("accept", None, None, {"calls": 0}, "", None)
+            if allow_counter and rng.random() < 0.45:
+                ctr = random_valid_counter_offer(
+                    game,
+                    offer,
+                    responder,
+                    rng,
+                    prior_counters=prior_counters if prior_counters is not None else set(),
+                    max_cards_per_side=max_cards_per_side,
+                )
+                if ctr is not None:
+                    return ("counter", ctr[0], ctr[1], {"calls": 0}, "", None)
+            return ("reject", None, None, {"calls": 0}, "", None)
+        if self.mode == "random":
+            if can_afford_original and rng.random() < 0.5:
+                return ("accept", None, None, {"calls": 0}, "", None)
+            return ("reject", None, None, {"calls": 0}, "", None)
         if self.mode.startswith("trade_value_fn") and self._trade_bot is not None:
-            return (self._trade_bot.decide_trade_response(game, responder, offer), {"calls": 0})
-        return ("reject", {"calls": 0})
+            dec, cg, ca = self._trade_bot.decide_trade_response_with_counter(
+                game,
+                responder,
+                offer,
+                allow_counter=allow_counter,
+                max_cards_per_side=max_cards_per_side,
+                prior_counters=prior_counters,
+            )
+            return (dec, cg, ca, {"calls": 0}, "", None)
+        return ("reject", None, None, {"calls": 0}, "", None)
 
-    def choose_trade_confirm(self, game, offerer, offer, acceptors, trade_ledger, rng, tracker, step_num):
-        if not acceptors:
-            return (None, {"calls": 0})
+    def choose_trade_confirm(
+        self,
+        game,
+        offerer,
+        offer,
+        acceptors,
+        trade_ledger,
+        rng,
+        tracker,
+        step_num,
+        affordable_counters=(),
+        unaffordable_counters=(),
+        responder_messages=None,
+        table_talk=(),
+        private_note=None,
+    ):
+        if not acceptors and not affordable_counters:
+            return ("cancel", None, {"calls": 0}, "", None)
         if self.mode == "first_legal":
-            return (None, {"calls": 0})
+            return ("cancel", None, {"calls": 0}, "", None)
         if self.mode in ("random", "random_trade"):
-            return (rng.choice(list(acceptors)), {"calls": 0})
+            options: List[Tuple[str, Color]] = [("original", c) for c in acceptors] + [
+                ("counter", r.responder) for r in affordable_counters
+            ]
+            if not options:
+                return ("cancel", None, {"calls": 0}, "", None)
+            res_kind, chosen = rng.choice(options)
+            return (res_kind, chosen, {"calls": 0}, "", None)
         if self._trade_bot is not None:
-            return (self._trade_bot.decide_trade_confirm(game, offerer, offer, acceptors), {"calls": 0})
-        return (None, {"calls": 0})
+            res_kind, chosen = self._trade_bot.decide_trade_confirm_with_counters(
+                game, offerer, offer, acceptors, affordable_counters
+            )
+            return (res_kind, chosen, {"calls": 0}, "", None)
+        return ("cancel", None, {"calls": 0}, "", None)
 
-    def choose_batched_discard(self, game, color, discard_count, trade_ledger, rng, tracker, step_num):
+    def choose_batched_discard(
+        self,
+        game,
+        color,
+        discard_count,
+        trade_ledger,
+        rng,
+        tracker,
+        step_num,
+        table_talk=(),
+        private_note=None,
+    ):
         if self.mode == "first_legal":
             hand = get_player_freqdeck(game.state, color)
             arr = [0, 0, 0, 0, 0]
@@ -654,7 +823,7 @@ class BotSeatPlayer(SeatPlayer):
                 rem -= take
                 if rem == 0:
                     break
-            return ((arr[0], arr[1], arr[2], arr[3], arr[4]), {"calls": 0})
+            return ((arr[0], arr[1], arr[2], arr[3], arr[4]), {"calls": 0}, None)
         if self.mode in ("random", "random_trade"):
             hand = get_player_freqdeck(game.state, color)
             cards: List[int] = []
@@ -664,9 +833,9 @@ class BotSeatPlayer(SeatPlayer):
             arr = [0, 0, 0, 0, 0]
             for idx in picked:
                 arr[idx] += 1
-            return ((arr[0], arr[1], arr[2], arr[3], arr[4]), {"calls": 0})
+            return ((arr[0], arr[1], arr[2], arr[3], arr[4]), {"calls": 0}, None)
         assert self._trade_bot is not None
-        return (self._trade_bot.decide_batched_discard(game, color, discard_count), {"calls": 0})
+        return (self._trade_bot.decide_batched_discard(game, color, discard_count), {"calls": 0}, None)
 
 
 class LLMSeatPlayer(SeatPlayer):
@@ -680,6 +849,9 @@ class LLMSeatPlayer(SeatPlayer):
         enable_trading: bool = True,
         max_offers_per_turn: int = MAX_OFFERS_PER_TURN_DEFAULT,
         max_cards_per_side: int = MAX_CARDS_PER_SIDE_DEFAULT,
+        enable_counter_offers: bool = False,
+        enable_chat: bool = False,
+        enable_notes: bool = False,
     ) -> None:
         super().__init__(spec=spec, seat_label=seat_label)
         self.agent = agent
@@ -687,10 +859,17 @@ class LLMSeatPlayer(SeatPlayer):
         self.enable_trading = enable_trading
         self.max_offers_per_turn = max_offers_per_turn
         self.max_cards_per_side = max_cards_per_side
+        self.enable_counter_offers = enable_counter_offers
+        self.enable_chat = enable_chat
+        self.enable_notes = enable_notes
+        self.strict_v21 = bool(enable_counter_offers or enable_chat or enable_notes)
         self.sys_prompt = build_v2_system_prompt(
             enable_trading=enable_trading,
             max_offers=max_offers_per_turn,
             max_cards=max_cards_per_side,
+            enable_counter_offers=enable_counter_offers,
+            enable_chat=enable_chat,
+            enable_notes=enable_notes,
         )
 
     def _invoke_and_record(
@@ -702,7 +881,6 @@ class LLMSeatPlayer(SeatPlayer):
         attempt: int,
         color: Color,
     ) -> Tuple[LLMCallResult, float]:
-        """Reserve budget, execute one LLM call, and release reservation on error. Caller settles with parse status."""
         worst = _worst_case_call_cost(self.agent, len(self.sys_prompt) + len(user_prompt))
         reserved = tracker.reserve(worst)
         try:
@@ -761,6 +939,8 @@ class LLMSeatPlayer(SeatPlayer):
             "list_equiv_cost_usd": 0.0,
             "invalid_move": 0,
             "invalid_trade": 0,
+            "dropped_messages": 0,
+            "dropped_notes": 0,
             "resolved_model": "",
             "stop_reason": "",
             "parse_error": "",
@@ -768,7 +948,13 @@ class LLMSeatPlayer(SeatPlayer):
         }
 
     @staticmethod
-    def _accum_tel(tel: Dict[str, Any], res: LLMCallResult, parse_error: str) -> None:
+    def _accum_tel(
+        tel: Dict[str, Any],
+        res: LLMCallResult,
+        parse_error: str,
+        dropped_msg: int = 0,
+        dropped_note: int = 0,
+    ) -> None:
         tel["calls"] += 1
         if _is_truncated_stop(res.stop_reason):
             tel["truncations"] += 1
@@ -778,6 +964,8 @@ class LLMSeatPlayer(SeatPlayer):
         tel["latency_s"] += res.latency_s
         tel["cost_usd"] += res.estimated_cost_usd
         tel["list_equiv_cost_usd"] += res.list_equiv_cost_usd
+        tel["dropped_messages"] += dropped_msg
+        tel["dropped_notes"] += dropped_note
         tel["resolved_model"] = res.resolved_model
         tel["stop_reason"] = res.stop_reason
         tel["parse_error"] = parse_error
@@ -785,7 +973,17 @@ class LLMSeatPlayer(SeatPlayer):
 
     @staticmethod
     def _ledger_lines(trade_ledger: Sequence[TradeRecord]) -> List[str]:
-        return [r.public_summary() for r in trade_ledger[-15:]]
+        return [r.public_summary() for r in trade_ledger[-TRADE_LEDGER_WINDOW:]]
+
+    def _talk_lines(self, table_talk: Sequence[Dict[str, Any]]) -> Optional[List[str]]:
+        if not self.enable_chat or not table_talk:
+            return None
+        return _format_table_talk_lines(table_talk)
+
+    def _note_arg(self, private_note: Optional[str]) -> Optional[str]:
+        if not self.enable_notes or not private_note:
+            return None
+        return private_note
 
     @staticmethod
     def _fallback_move(ordered_actions: Sequence[Action], rng: random.Random) -> Action:
@@ -808,12 +1006,17 @@ class LLMSeatPlayer(SeatPlayer):
         rng,
         tracker,
         step_num,
+        table_talk=(),
+        private_note=None,
+        allow_move_chat=False,
     ):
         pos_text, _ = render_position(
             game,
             playable_actions=ordered_actions,
             viewer=color,
             trade_ledger_lines=self._ledger_lines(trade_ledger),
+            table_talk_lines=self._talk_lines(table_talk),
+            private_note=self._note_arg(private_note),
         )
         offers_left = max(0, max_offers_per_turn - offers_this_turn)
         tel = self._empty_tel()
@@ -826,14 +1029,25 @@ class LLMSeatPlayer(SeatPlayer):
                 offers_left=offers_left,
                 max_cards=max_cards_per_side,
                 retry_error=retry_err,
+                allow_chat=self.enable_chat,
+                allow_move_chat=allow_move_chat,
+                allow_notes=self.enable_notes,
             )
             res, reserved = self._invoke_and_record(up, tracker, step_num, "turn", attempt + 1, color)
-            parsed = parse_turn_action(res.text, len(ordered_actions), allow_trade=can_trade)
+            parsed = parse_turn_action(
+                res.text,
+                len(ordered_actions),
+                allow_trade=can_trade,
+                strict_v21=self.strict_v21,
+                truncated=_is_truncated_stop(res.stop_reason),
+                allow_chat=self.enable_chat,
+                allow_notes=self.enable_notes,
+            )
 
             if parsed.kind == "move" and parsed.move_number is not None:
                 self._settle_call(tracker, reserved, res, step_num, "turn", attempt + 1, color, True, "")
-                self._accum_tel(tel, res, "")
-                return ("move", ordered_actions[parsed.move_number - 1], tel)
+                self._accum_tel(tel, res, "", parsed.dropped_message, parsed.dropped_note)
+                return ("move", ordered_actions[parsed.move_number - 1], tel, parsed.message, parsed.note)
 
             if parsed.kind == "trade" and parsed.give is not None and parsed.ask is not None:
                 ok, reason = validate_trade_offer(
@@ -848,8 +1062,14 @@ class LLMSeatPlayer(SeatPlayer):
                 )
                 if ok:
                     self._settle_call(tracker, reserved, res, step_num, "turn", attempt + 1, color, True, "")
-                    self._accum_tel(tel, res, "")
-                    return ("trade", TradeOffer(offerer=color, give=parsed.give, ask=parsed.ask), tel)
+                    self._accum_tel(tel, res, "", parsed.dropped_message, parsed.dropped_note)
+                    return (
+                        "trade",
+                        TradeOffer(offerer=color, give=parsed.give, ask=parsed.ask, message=parsed.message),
+                        tel,
+                        parsed.message,
+                        parsed.note,
+                    )
                 retry_err = reason
                 self._settle_call(tracker, reserved, res, step_num, "turn", attempt + 1, color, False, reason)
                 self._accum_tel(tel, res, reason)
@@ -866,69 +1086,175 @@ class LLMSeatPlayer(SeatPlayer):
                 else:
                     tel["invalid_move"] += 1
 
-        return ("move", self._fallback_move(ordered_actions, rng), tel)
+        # Fallback carries NO message and NO note!
+        return ("move", self._fallback_move(ordered_actions, rng), tel, "", None)
 
-    def choose_trade_response(self, game, responder, offer, trade_ledger, rng, tracker, step_num):
+    def choose_trade_response(
+        self,
+        game,
+        responder,
+        offer,
+        trade_ledger,
+        rng,
+        tracker,
+        step_num,
+        can_afford_original=True,
+        allow_counter=False,
+        max_cards_per_side=MAX_CARDS_PER_SIDE_DEFAULT,
+        prior_counters=None,
+        table_talk=(),
+        private_note=None,
+    ):
         pos_text, _ = render_position(
             game,
             playable_actions=[],
             viewer=responder,
             trade_ledger_lines=self._ledger_lines(trade_ledger),
+            table_talk_lines=self._talk_lines(table_talk),
+            private_note=self._note_arg(private_note),
             include_legal_moves=False,
         )
         tel = self._empty_tel()
         retry_err: Optional[str] = None
         for attempt in range(2):
-            up = build_trade_response_prompt(pos_text, offer, responder, retry_error=retry_err)
+            up = build_trade_response_prompt(
+                pos_text,
+                offer,
+                responder,
+                retry_error=retry_err,
+                can_afford_original=can_afford_original,
+                allow_counter=allow_counter,
+                max_cards=max_cards_per_side,
+                allow_chat=self.enable_chat,
+                allow_notes=self.enable_notes,
+            )
             res, reserved = self._invoke_and_record(
                 up, tracker, step_num, "trade_response", attempt + 1, responder
             )
-            parsed = parse_trade_response_action(res.text)
+            parsed = parse_trade_response_action(
+                res.text,
+                can_afford_original=can_afford_original,
+                allow_counter=allow_counter,
+                strict_v21=self.strict_v21,
+                truncated=_is_truncated_stop(res.stop_reason),
+                allow_chat=self.enable_chat,
+                allow_notes=self.enable_notes,
+            )
             if parsed.kind in ("accept", "reject"):
                 self._settle_call(
                     tracker, reserved, res, step_num, "trade_response", attempt + 1, responder, True, ""
                 )
-                self._accum_tel(tel, res, "")
-                return (parsed.kind, tel)
-            retry_err = parsed.error
-            self._settle_call(
-                tracker, reserved, res, step_num, "trade_response", attempt + 1, responder, False, parsed.error
-            )
-            self._accum_tel(tel, res, parsed.error)
+                self._accum_tel(tel, res, "", parsed.dropped_message, parsed.dropped_note)
+                return (parsed.kind, None, None, tel, parsed.message, parsed.note)
+            if parsed.kind == "counter" and parsed.give is not None and parsed.ask is not None:
+                ok, reason = validate_counter_offer(
+                    game,
+                    offer,
+                    responder,
+                    parsed.give,
+                    parsed.ask,
+                    max_cards_per_side=max_cards_per_side,
+                    prior_counters_since_hand_change=prior_counters,
+                )
+                if ok:
+                    self._settle_call(
+                        tracker, reserved, res, step_num, "trade_response", attempt + 1, responder, True, ""
+                    )
+                    self._accum_tel(tel, res, "", parsed.dropped_message, parsed.dropped_note)
+                    return ("counter", parsed.give, parsed.ask, tel, parsed.message, parsed.note)
+                retry_err = reason
+                self._settle_call(
+                    tracker, reserved, res, step_num, "trade_response", attempt + 1, responder, False, reason
+                )
+                self._accum_tel(tel, res, reason)
+            else:
+                retry_err = parsed.error
+                self._settle_call(
+                    tracker, reserved, res, step_num, "trade_response", attempt + 1, responder, False, parsed.error
+                )
+                self._accum_tel(tel, res, parsed.error)
+
             if attempt == 0:
                 tel["retries"] += 1
             else:
                 tel["invalid_trade"] += 1
-        return ("reject", tel)
 
-    def choose_trade_confirm(self, game, offerer, offer, acceptors, trade_ledger, rng, tracker, step_num):
+        # Fallback carries NO message and NO note!
+        return ("reject", None, None, tel, "", None)
+
+    def choose_trade_confirm(
+        self,
+        game,
+        offerer,
+        offer,
+        acceptors,
+        trade_ledger,
+        rng,
+        tracker,
+        step_num,
+        affordable_counters=(),
+        unaffordable_counters=(),
+        responder_messages=None,
+        table_talk=(),
+        private_note=None,
+    ):
         pos_text, _ = render_position(
             game,
             playable_actions=[],
             viewer=offerer,
             trade_ledger_lines=self._ledger_lines(trade_ledger),
+            table_talk_lines=self._talk_lines(table_talk),
+            private_note=self._note_arg(private_note),
             include_legal_moves=False,
         )
         tel = self._empty_tel()
         retry_err: Optional[str] = None
+        aff_colors = [r.responder for r in affordable_counters]
+        unaff_colors = [r.responder for r in unaffordable_counters]
+
         for attempt in range(2):
-            up = build_trade_confirm_prompt(pos_text, offer, acceptors, retry_error=retry_err)
+            up = build_trade_confirm_prompt(
+                pos_text,
+                offer,
+                acceptors,
+                retry_error=retry_err,
+                affordable_counters=affordable_counters,
+                unaffordable_counters=unaffordable_counters,
+                responder_messages=responder_messages,
+                allow_chat=self.enable_chat,
+                allow_notes=self.enable_notes,
+            )
             res, reserved = self._invoke_and_record(
                 up, tracker, step_num, "trade_confirm", attempt + 1, offerer
             )
-            parsed = parse_trade_confirm_action(res.text, acceptors)
+            parsed = parse_trade_confirm_action(
+                res.text,
+                acceptors,
+                affordable_counters=aff_colors,
+                unaffordable_counters=unaff_colors,
+                strict_v21=self.strict_v21,
+                truncated=_is_truncated_stop(res.stop_reason),
+                allow_chat=self.enable_chat,
+                allow_notes=self.enable_notes,
+            )
             if parsed.kind == "cancel":
                 self._settle_call(
                     tracker, reserved, res, step_num, "trade_confirm", attempt + 1, offerer, True, ""
                 )
-                self._accum_tel(tel, res, "")
-                return (None, tel)
+                self._accum_tel(tel, res, "", parsed.dropped_message, parsed.dropped_note)
+                return ("cancel", None, tel, parsed.message, parsed.note)
             if parsed.kind == "confirm" and parsed.partner is not None:
                 self._settle_call(
                     tracker, reserved, res, step_num, "trade_confirm", attempt + 1, offerer, True, ""
                 )
-                self._accum_tel(tel, res, "")
-                return (COLOR_BY_VALUE[parsed.partner], tel)
+                self._accum_tel(tel, res, "", parsed.dropped_message, parsed.dropped_note)
+                return ("original", COLOR_BY_VALUE[parsed.partner], tel, parsed.message, parsed.note)
+            if parsed.kind == "accept_counter" and parsed.partner is not None:
+                self._settle_call(
+                    tracker, reserved, res, step_num, "trade_confirm", attempt + 1, offerer, True, ""
+                )
+                self._accum_tel(tel, res, "", parsed.dropped_message, parsed.dropped_note)
+                return ("counter", COLOR_BY_VALUE[parsed.partner], tel, parsed.message, parsed.note)
             retry_err = parsed.error
             self._settle_call(
                 tracker, reserved, res, step_num, "trade_confirm", attempt + 1, offerer, False, parsed.error
@@ -938,31 +1264,54 @@ class LLMSeatPlayer(SeatPlayer):
                 tel["retries"] += 1
             else:
                 tel["invalid_trade"] += 1
-        return (None, tel)
 
-    def choose_batched_discard(self, game, color, discard_count, trade_ledger, rng, tracker, step_num):
+        # Fallback carries NO message and NO note!
+        return ("cancel", None, tel, "", None)
+
+    def choose_batched_discard(
+        self,
+        game,
+        color,
+        discard_count,
+        trade_ledger,
+        rng,
+        tracker,
+        step_num,
+        table_talk=(),
+        private_note=None,
+    ):
         pos_text, _ = render_position(
             game,
             playable_actions=[],
             viewer=color,
             trade_ledger_lines=self._ledger_lines(trade_ledger),
+            table_talk_lines=self._talk_lines(table_talk),
+            private_note=self._note_arg(private_note),
             include_legal_moves=False,
         )
         tel = self._empty_tel()
         retry_err: Optional[str] = None
         for attempt in range(2):
-            up = build_batched_discard_prompt(pos_text, discard_count, retry_error=retry_err)
+            up = build_batched_discard_prompt(
+                pos_text, discard_count, retry_error=retry_err, allow_notes=self.enable_notes
+            )
             res, reserved = self._invoke_and_record(
                 up, tracker, step_num, "discard", attempt + 1, color
             )
-            parsed = parse_batched_discard_action(res.text, discard_count)
+            parsed = parse_batched_discard_action(
+                res.text,
+                discard_count,
+                strict_v21=self.strict_v21,
+                truncated=_is_truncated_stop(res.stop_reason),
+                allow_notes=self.enable_notes,
+            )
             if parsed.kind == "discard" and parsed.discard_cards is not None:
                 if player_resource_freqdeck_contains(game.state, color, list(parsed.discard_cards)):
                     self._settle_call(
                         tracker, reserved, res, step_num, "discard", attempt + 1, color, True, ""
                     )
-                    self._accum_tel(tel, res, "")
-                    return (parsed.discard_cards, tel)
+                    self._accum_tel(tel, res, "", 0, parsed.dropped_note)
+                    return (parsed.discard_cards, tel, parsed.note)
                 retry_err = "You do not hold all the resources you tried to discard."
             else:
                 retry_err = parsed.error
@@ -975,7 +1324,7 @@ class LLMSeatPlayer(SeatPlayer):
             else:
                 tel["invalid_move"] += 1
 
-        # Seeded random valid discard fallback
+        # Seeded random valid discard fallback (NO note)
         hand = get_player_freqdeck(game.state, color)
         pool: List[int] = []
         for i in range(5):
@@ -984,7 +1333,7 @@ class LLMSeatPlayer(SeatPlayer):
         arr = [0, 0, 0, 0, 0]
         for idx in picked:
             arr[idx] += 1
-        return ((arr[0], arr[1], arr[2], arr[3], arr[4]), tel)
+        return ((arr[0], arr[1], arr[2], arr[3], arr[4]), tel, None)
 
 
 def build_seat_player(
@@ -999,11 +1348,21 @@ def build_seat_player(
     min_interval_s: float = 0.0,
     allow_unpriced: bool = False,
     bot_propose_margin: float = BOT_PROPOSE_MARGIN_DEFAULT,
+    bot_counter_margin: float = BOT_COUNTER_MARGIN_DEFAULT,
+    enable_counter_offers: bool = False,
+    enable_chat: bool = False,
+    enable_notes: bool = False,
+    ollama_num_ctx: Optional[int] = None,
 ) -> SeatPlayer:
     """Create a SeatPlayer from a CLI agent spec (synchronous calls only; no batch pricing)."""
     bot_exact = ("first_legal", "random", "random_trade", "value_fn", "trade_value_fn")
     if spec in bot_exact or any(spec.startswith(p + ":") for p in ("value_fn", "trade_value_fn")):
-        return BotSeatPlayer(spec=spec, seat_label=seat_label, propose_margin=bot_propose_margin)
+        return BotSeatPlayer(
+            spec=spec,
+            seat_label=seat_label,
+            propose_margin=bot_propose_margin,
+            counter_margin=bot_counter_margin,
+        )
     if spec.startswith("gemini:") and effort is not None:
         raise ValueError(
             "Gemini adapter does not map --effort yet; omit --effort when running Gemini seats."
@@ -1016,6 +1375,7 @@ def build_seat_player(
         min_interval_s=min_interval_s,
         batch_pricing=False,
         allow_unpriced=allow_unpriced,
+        ollama_num_ctx=ollama_num_ctx if spec.startswith("ollama:") else None,
     )
     return LLMSeatPlayer(
         spec=spec,
@@ -1024,6 +1384,9 @@ def build_seat_player(
         enable_trading=enable_trading,
         max_offers_per_turn=max_offers_per_turn,
         max_cards_per_side=max_cards_per_side,
+        enable_counter_offers=enable_counter_offers,
+        enable_chat=enable_chat,
+        enable_notes=enable_notes,
     )
 
 
@@ -1072,23 +1435,20 @@ def play_arena_game(
     max_cards_per_side: int = MAX_CARDS_PER_SIDE_DEFAULT,
     max_turns: int = 250,
     vps_to_win: int = 10,
+    enable_counter_offers: bool = False,
+    enable_chat: bool = False,
+    enable_notes: bool = False,
     decision_log_path: Optional[Path] = None,
     calls_log_path: Optional[Path] = None,
     max_budget_usd: Optional[float] = 50.0,
     spent_usd_ref: Optional[List[float]] = None,
     verify_invariants_each_step: bool = False,
 ) -> Dict[str, Any]:
-    """Play (or resume mid-game from `decision_log_path`) one 4-player v2 Catan game.
-
-    - Uses exact fixed seating `SEAT_COLORS`, paired dice stream, and event-indexed steals.
-    - Checkpoints EVERY decision phase (`discard`, `move`, `trade_offer`, per-responder
-      `trade_response`, `trade_confirm`) durably with `flush+fsync`, plus every individual
-      LLM call (including failed retries) to `calls_log_path`.
-    - Raises `QuotaExhaustedError`, `BudgetCapExceededError`, or `ArenaAPIError` cleanly
-      without fallback moves.
-    """
+    """Play (or resume mid-game from `decision_log_path`) one 4-player v2.0/v2.1 Catan game."""
     if len(seat_players) != 4:
         raise ValueError("Arena requires exactly 4 SeatPlayers")
+    if enable_counter_offers and not enable_trading:
+        raise ValueError("enable_counter_offers cannot be True when enable_trading is False")
 
     install_fast_rollouts()
     game = create_fixed_seat_game(seed=board_seed, vps_to_win=vps_to_win)
@@ -1121,7 +1481,6 @@ def play_arena_game(
                 return game.execute(act, action_record=ActionRecord(action=act, result=stolen))
         return game.execute(act)
 
-    # Per-seat game stats
     stats: Dict[Color, Dict[str, Any]] = {
         c: {
             "agent": player_by_color[c].label,
@@ -1139,12 +1498,19 @@ def play_arena_game(
             "list_equiv_cost_usd": 0.0,
             "invalid_moves": 0,
             "invalid_trades": 0,
+            "dropped_messages": 0,
+            "dropped_notes": 0,
             "offers_made": 0,
             "offers_accepted_by_any": 0,
             "trades_confirmed_as_offerer": 0,
             "trades_confirmed_as_partner": 0,
+            "counters_made": 0,
+            "counters_accepted_as_responder": 0,
+            "counters_accepted_as_offerer": 0,
             "responses_asked": 0,
             "responses_accepted": 0,
+            "chat_messages_sent": 0,
+            "notes_updated": 0,
         }
         for i, c in enumerate(SEAT_COLORS)
     }
@@ -1169,11 +1535,53 @@ def play_arena_game(
         st["list_equiv_cost_usd"] += float(tel.get("list_equiv_cost_usd", 0.0))
         st["invalid_moves"] += int(tel.get("invalid_move", 0))
         st["invalid_trades"] += int(tel.get("invalid_trade", 0))
+        st["dropped_messages"] += int(tel.get("dropped_messages", 0))
+        st["dropped_notes"] += int(tel.get("dropped_notes", 0))
 
     trade_ledger: List[TradeRecord] = []
+    table_talk: List[Dict[str, Any]] = []
+    private_notes: Dict[Color, str] = {c: "" for c in SEAT_COLORS}
+    non_trade_chat_this_turn: set[Color] = set()
     offers_this_turn = 0
     prior_offers: set[Tuple[int, ...]] = set()
+    prior_counters_by_seat: Dict[Color, set[Tuple[int, ...]]] = {c: set() for c in SEAT_COLORS}
     last_turn_signature = (game.state.num_turns, game.state.current_turn_index)
+
+    def clear_hand_change_caches() -> None:
+        prior_offers.clear()
+        for s_set in prior_counters_by_seat.values():
+            s_set.clear()
+
+    def apply_seat_extras(
+        color: Color,
+        turn_num: int,
+        event_label: str,
+        message: str,
+        note: Optional[str],
+        is_non_trade_move: bool = False,
+    ) -> str:
+        """Apply note + chat state strictly on the main thread (shared by BOTH live and replay!)."""
+        if enable_notes and note is not None:
+            private_notes[color] = note
+            stats[color]["notes_updated"] += 1
+        applied_msg = ""
+        if enable_chat and message:
+            if is_non_trade_move and color in non_trade_chat_this_turn:
+                stats[color]["dropped_messages"] += 1
+                return ""
+            if is_non_trade_move:
+                non_trade_chat_this_turn.add(color)
+            applied_msg = message
+            table_talk.append(
+                {
+                    "turn": int(turn_num),
+                    "speaker": color.value,
+                    "event": event_label,
+                    "msg": message,
+                }
+            )
+            stats[color]["chat_messages_sent"] += 1
+        return applied_msg
 
     replay_entries = _load_jsonl(decision_log_path, repair_torn_tail=True) if decision_log_path else []
     replay_cursor = 0
@@ -1184,7 +1592,8 @@ def play_arena_game(
         cur_sig = (game.state.num_turns, game.state.current_turn_index)
         if cur_sig != last_turn_signature:
             offers_this_turn = 0
-            prior_offers.clear()
+            clear_hand_change_caches()
+            non_trade_chat_this_turn.clear()
             last_turn_signature = cur_sig
 
         state = game.state
@@ -1212,27 +1621,37 @@ def play_arena_game(
                     raise RuntimeError(f"Decision log mismatch at step {step_num}: {entry}")
                 discard_tuple = tuple(entry["cards"])  # type: ignore[assignment]
                 add_tel(active, entry.get("telemetry", {}))
+                apply_seat_extras(active, state.num_turns, "discard", "", entry.get("note"))
             else:
                 step_rng = random.Random(derive_seed("v2_step", game_id, step_num))
-                discard_tuple, tel = seat_p.choose_batched_discard(
-                    game, active, discard_count, trade_ledger, step_rng, tracker, step_num
+                discard_tuple, tel, note_val = seat_p.choose_batched_discard(
+                    game,
+                    active,
+                    discard_count,
+                    trade_ledger,
+                    step_rng,
+                    tracker,
+                    step_num,
+                    table_talk=table_talk,
+                    private_note=private_notes[active],
                 )
                 add_tel(active, tel)
-                _append_log(
-                    decision_log_path,
-                    {
-                        "step": step_num,
-                        "event": "discard",
-                        "turn": state.num_turns,
-                        "color": active.value,
-                        "cards": list(discard_tuple),
-                        "telemetry": tel,
-                    },
-                )
+                apply_seat_extras(active, state.num_turns, "discard", "", note_val)
+                log_row: Dict[str, Any] = {
+                    "step": step_num,
+                    "event": "discard",
+                    "turn": state.num_turns,
+                    "color": active.value,
+                    "cards": list(discard_tuple),
+                    "telemetry": tel,
+                }
+                if note_val is not None:
+                    log_row["note"] = note_val
+                _append_log(decision_log_path, log_row)
             for res_i, cnt in enumerate(discard_tuple):
                 for _ in range(cnt):
                     execute_game_action(Action(active, ActionType.DISCARD_RESOURCE, RESOURCES[res_i]))
-            prior_offers.clear()
+            clear_hand_change_caches()
             step_num += 1
             if verify_invariants_each_step:
                 verify_game_invariants(game)
@@ -1258,6 +1677,7 @@ def play_arena_game(
             continue
 
         offer: Optional[TradeOffer] = None
+        allow_move_chat = enable_chat and (active not in non_trade_chat_this_turn)
 
         if replay_cursor < len(replay_entries):
             entry = replay_entries[replay_cursor]
@@ -1270,26 +1690,37 @@ def play_arena_game(
                 replay_cursor += 1
                 chosen_action = deserialize_action(entry["action"])
                 add_tel(active, entry.get("telemetry", {}))
+                apply_seat_extras(
+                    active,
+                    state.num_turns,
+                    _public_move_event_label(chosen_action),
+                    str(entry.get("message") or ""),
+                    entry.get("note"),
+                    is_non_trade_move=True,
+                )
                 execute_game_action(chosen_action)
                 if chosen_action.action_type != ActionType.END_TURN:
-                    prior_offers.clear()
+                    clear_hand_change_caches()
                 step_num += 1
                 if verify_invariants_each_step:
                     verify_game_invariants(game)
                 continue
             elif ev == "trade_offer":
                 replay_cursor += 1
+                offer_msg = str(entry.get("message") or "")
                 offer = TradeOffer(
                     offerer=active,
                     give=tuple(entry["give"]),  # type: ignore[arg-type]
                     ask=tuple(entry["ask"]),  # type: ignore[arg-type]
+                    message=offer_msg,
                 )
                 add_tel(active, entry.get("telemetry", {}))
+                apply_seat_extras(active, state.num_turns, "trade_offer", offer_msg, entry.get("note"))
             else:
                 raise RuntimeError(f"Unexpected decision log event at step {step_num}: {entry}")
         else:
             step_rng = random.Random(derive_seed("v2_step", game_id, step_num))
-            kind, payload_obj, tel = seat_p.choose_turn(
+            kind, payload_obj, tel, msg_val, note_val = seat_p.choose_turn(
                 game=game,
                 color=active,
                 ordered_actions=ordered_actions,
@@ -1302,38 +1733,50 @@ def play_arena_game(
                 rng=step_rng,
                 tracker=tracker,
                 step_num=step_num,
+                table_talk=table_talk,
+                private_note=private_notes[active],
+                allow_move_chat=allow_move_chat,
             )
             add_tel(active, tel)
 
             if kind == "move":
                 chosen_action = payload_obj
+                applied_msg = apply_seat_extras(
+                    active,
+                    state.num_turns,
+                    _public_move_event_label(chosen_action),
+                    msg_val,
+                    note_val,
+                    is_non_trade_move=True,
+                )
                 execute_game_action(chosen_action)
                 if chosen_action.action_type != ActionType.END_TURN:
-                    prior_offers.clear()
-                _append_log(
-                    decision_log_path,
-                    {
-                        "step": step_num,
-                        "event": "move",
-                        "turn": state.num_turns,
-                        "color": active.value,
-                        "action": serialize_action(chosen_action),
-                        "telemetry": tel,
-                    },
-                )
+                    clear_hand_change_caches()
+                log_row = {
+                    "step": step_num,
+                    "event": "move",
+                    "turn": state.num_turns,
+                    "color": active.value,
+                    "action": serialize_action(chosen_action),
+                    "telemetry": tel,
+                }
+                if applied_msg:
+                    log_row["message"] = applied_msg
+                if note_val is not None:
+                    log_row["note"] = note_val
+                _append_log(decision_log_path, log_row)
                 step_num += 1
                 if verify_invariants_each_step:
                     verify_game_invariants(game)
                 continue
 
             # Central offer validation for BOTH bots and LLMs before starting TradeSession.
-            offer = payload_obj
-            assert offer is not None
+            raw_offer: TradeOffer = payload_obj
             ok, reason = validate_trade_offer(
                 game,
                 active,
-                offer.give,
-                offer.ask,
+                raw_offer.give,
+                raw_offer.ask,
                 offers_this_turn=offers_this_turn,
                 max_offers_per_turn=max_offers_per_turn,
                 max_cards_per_side=max_cards_per_side,
@@ -1343,18 +1786,27 @@ def play_arena_game(
                 raise RuntimeError(
                     f"Illegal trade offer proposed by {seat_p.label} ({active.value}): {reason}"
                 )
-            _append_log(
-                decision_log_path,
-                {
-                    "step": step_num,
-                    "event": "trade_offer",
-                    "turn": state.num_turns,
-                    "color": active.value,
-                    "give": list(offer.give),
-                    "ask": list(offer.ask),
-                    "telemetry": tel,
-                },
+            applied_msg = apply_seat_extras(active, state.num_turns, "trade_offer", msg_val, note_val)
+            offer = TradeOffer(
+                offerer=active,
+                give=raw_offer.give,
+                ask=raw_offer.ask,
+                message=applied_msg,
             )
+            log_row = {
+                "step": step_num,
+                "event": "trade_offer",
+                "turn": state.num_turns,
+                "color": active.value,
+                "give": list(offer.give),
+                "ask": list(offer.ask),
+                "telemetry": tel,
+            }
+            if applied_msg:
+                log_row["message"] = applied_msg
+            if note_val is not None:
+                log_row["note"] = note_val
+            _append_log(decision_log_path, log_row)
 
         # Shared TradeSession resolution (handles both live AND mid-session resumed trades!)
         assert offer is not None
@@ -1363,7 +1815,21 @@ def play_arena_game(
         stats[active]["offers_made"] += 1
 
         opponents = [c for c in SEAT_COLORS if c != active]
-        affordable_opps = [opp for opp in opponents if responder_can_afford(game, opp, offer.ask)]
+        can_afford_map = {opp: responder_can_afford(game, opp, offer.ask) for opp in opponents}
+        # Determine which opponents should be polled vs silently auto-rejected:
+        # - chat ON: poll ALL 3 opponents (silence would leak unaffordability and block replies).
+        # - counters ON (chat OFF): poll all opponents holding >= 1 card (public count).
+        # - v2.0 (both OFF): poll only affordable opponents.
+        eligible_to_poll: List[Color] = []
+        for opp in opponents:
+            if enable_chat:
+                eligible_to_poll.append(opp)
+            elif enable_counter_offers:
+                if player_num_resource_cards(game.state, opp) > 0:
+                    eligible_to_poll.append(opp)
+            else:
+                if can_afford_map[opp]:
+                    eligible_to_poll.append(opp)
 
         # 2a. Consume any already-logged `trade_response` entries for this step.
         logged_resp: Dict[Color, Dict[str, Any]] = {}
@@ -1379,15 +1845,76 @@ def play_arena_game(
             rc = COLOR_BY_VALUE[r_entry["responder"]]
             logged_resp[rc] = r_entry
 
-        # 2b. Query only remaining affordable responders not yet logged; collect ALL finished futures!
-        to_poll = [opp for opp in affordable_opps if opp not in logged_resp]
+        # 2b. Query remaining responders not yet logged; freeze read-only chat/note snapshots for threads!
+        to_poll = [opp for opp in eligible_to_poll if opp not in logged_resp]
         if to_poll:
+            frozen_talk = list(table_talk)
+            frozen_notes = {c: private_notes[c] for c in to_poll}
+            frozen_prior_ctrs = {c: set(prior_counters_by_seat[c]) for c in to_poll}
+
+            def _build_resp_entry(
+                c: Color,
+                dec: str,
+                cg: Optional[Tuple[int, int, int, int, int]],
+                ca: Optional[Tuple[int, int, int, int, int]],
+                r_tel: Dict[str, Any],
+                r_msg: str,
+                r_note: Optional[str],
+            ) -> Dict[str, Any]:
+                if dec == "counter":
+                    if not enable_counter_offers or cg is None or ca is None:
+                        raise RuntimeError(f"Illegal counter-offer from {c.value} when counters disabled")
+                    ok_c, reason_c = validate_counter_offer(
+                        game,
+                        offer,
+                        c,
+                        cg,
+                        ca,
+                        max_cards_per_side=max_cards_per_side,
+                        prior_counters_since_hand_change=prior_counters_by_seat[c],
+                    )
+                    if not ok_c:
+                        raise RuntimeError(f"Illegal counter-offer from {c.value}: {reason_c}")
+                elif dec == "accept" and not can_afford_map[c]:
+                    raise RuntimeError(f"Responder {c.value} accepted an unaffordable trade")
+                row: Dict[str, Any] = {
+                    "step": step_num,
+                    "event": "trade_response",
+                    "turn": state.num_turns,
+                    "color": active.value,
+                    "responder": c.value,
+                    "decision": dec,
+                    "auto_rejected": False,
+                    "telemetry": r_tel,
+                }
+                if dec == "counter" and cg is not None and ca is not None:
+                    row["counter_give"] = list(cg)
+                    row["counter_ask"] = list(ca)
+                if r_msg:
+                    row["message"] = r_msg
+                if r_note is not None:
+                    row["note"] = r_note
+                return row
+
             any_llm_resp = any(player_by_color[c].is_llm for c in to_poll)
             if any_llm_resp and len(to_poll) > 1:
-                def _poll_one(c: Color) -> Tuple[str, Dict[str, Any]]:
+                def _poll_one(c: Color):
                     r_rng = random.Random(derive_seed("v2_resp", game_id, step_num, c.value))
+                    can_ctr = enable_counter_offers and (player_num_resource_cards(game.state, c) > 0)
                     return player_by_color[c].choose_trade_response(
-                        game, c, offer, trade_ledger, r_rng, tracker, step_num
+                        game,
+                        c,
+                        offer,
+                        trade_ledger,
+                        r_rng,
+                        tracker,
+                        step_num,
+                        can_afford_original=can_afford_map[c],
+                        allow_counter=can_ctr,
+                        max_cards_per_side=max_cards_per_side,
+                        prior_counters=frozen_prior_ctrs[c],
+                        table_talk=frozen_talk,
+                        private_note=frozen_notes[c],
                     )
 
                 with ThreadPoolExecutor(max_workers=len(to_poll)) as ex:
@@ -1401,17 +1928,8 @@ def play_arena_game(
                             if first_exc is None:
                                 first_exc = exc
                             continue
-                        dec, r_tel = fut.result()
-                        r_entry = {
-                            "step": step_num,
-                            "event": "trade_response",
-                            "turn": state.num_turns,
-                            "color": active.value,
-                            "responder": c.value,
-                            "decision": dec,
-                            "auto_rejected": False,
-                            "telemetry": r_tel,
-                        }
+                        dec, cg, ca, r_tel, r_msg, r_note = fut.result()
+                        r_entry = _build_resp_entry(c, dec, cg, ca, r_tel, r_msg, r_note)
                         _append_log(decision_log_path, r_entry)
                         logged_resp[c] = r_entry
                     if first_exc is not None:
@@ -1419,42 +1937,83 @@ def play_arena_game(
             else:
                 for c in to_poll:
                     r_rng = random.Random(derive_seed("v2_resp", game_id, step_num, c.value))
-                    dec, r_tel = player_by_color[c].choose_trade_response(
-                        game, c, offer, trade_ledger, r_rng, tracker, step_num
+                    can_ctr = enable_counter_offers and (player_num_resource_cards(game.state, c) > 0)
+                    dec, cg, ca, r_tel, r_msg, r_note = player_by_color[c].choose_trade_response(
+                        game,
+                        c,
+                        offer,
+                        trade_ledger,
+                        r_rng,
+                        tracker,
+                        step_num,
+                        can_afford_original=can_afford_map[c],
+                        allow_counter=can_ctr,
+                        max_cards_per_side=max_cards_per_side,
+                        prior_counters=frozen_prior_ctrs[c],
+                        table_talk=frozen_talk,
+                        private_note=frozen_notes[c],
                     )
-                    r_entry = {
-                        "step": step_num,
-                        "event": "trade_response",
-                        "turn": state.num_turns,
-                        "color": active.value,
-                        "responder": c.value,
-                        "decision": dec,
-                        "auto_rejected": False,
-                        "telemetry": r_tel,
-                    }
+                    r_entry = _build_resp_entry(c, dec, cg, ca, r_tel, r_msg, r_note)
                     _append_log(decision_log_path, r_entry)
                     logged_resp[c] = r_entry
 
+        # Apply ALL responder stats, counter tracking, chat, and notes in deterministic seat order!
         responses: List[TradeResponse] = []
+        responder_messages: Dict[Color, str] = {}
         for opp in opponents:
             if opp in logged_resp:
                 r_entry = logged_resp[opp]
                 dec = str(r_entry["decision"])
+                cg_raw = r_entry.get("counter_give")
+                ca_raw = r_entry.get("counter_ask")
+                cg_t = tuple(cg_raw) if cg_raw is not None else None
+                ca_t = tuple(ca_raw) if ca_raw is not None else None
+                r_msg = str(r_entry.get("message") or "")
+                r_note = r_entry.get("note")
                 add_tel(opp, r_entry.get("telemetry", {}))
                 stats[opp]["responses_asked"] += 1
                 if dec == "accept":
                     stats[opp]["responses_accepted"] += 1
-                responses.append(TradeResponse(responder=opp, decision=dec, auto_rejected=False))
+                elif dec == "counter" and cg_t is not None and ca_t is not None:
+                    stats[opp]["counters_made"] += 1
+                    prior_counters_by_seat[opp].add((*cg_t, *ca_t))
+                ev_lbl = f"trade_{dec}"
+                applied_r_msg = apply_seat_extras(opp, state.num_turns, ev_lbl, r_msg, r_note)
+                if applied_r_msg:
+                    responder_messages[opp] = applied_r_msg
+                responses.append(
+                    TradeResponse(
+                        responder=opp,
+                        decision=dec,
+                        auto_rejected=False,
+                        message=applied_r_msg,
+                        counter_give=cg_t,  # type: ignore[arg-type]
+                        counter_ask=ca_t,  # type: ignore[arg-type]
+                    )
+                )
             else:
                 responses.append(TradeResponse(responder=opp, decision="reject", auto_rejected=True))
 
-        # 2c. Confirm or cancel if at least one opponent accepted.
+        # 2c. Confirm, accept_counter, or cancel (gated on `acceptors or affordable_counters` — Blocker 5 fix!).
         acceptors = [r.responder for r in responses if r.decision == "accept"]
+        counters_all = [r for r in responses if r.decision == "counter" and r.counter_give and r.counter_ask]
+        affordable_counters = [
+            r for r in counters_all if offerer_can_afford_counter(game, active, r.counter_ask)  # type: ignore[arg-type]
+        ]
+        unaffordable_counters = [r for r in counters_all if r not in affordable_counters]
+        counter_by_responder = {r.responder: r for r in affordable_counters}
+
         partner: Optional[Color] = None
-        if not acceptors:
-            t_status = "rejected_all"
+        resolution = "rejected_all"
+        executed_give: Optional[Tuple[int, int, int, int, int]] = None
+        executed_ask: Optional[Tuple[int, int, int, int, int]] = None
+
+        if not acceptors and not affordable_counters:
+            t_status = "cancelled" if unaffordable_counters else "rejected_all"
+            resolution = "cancel" if unaffordable_counters else "rejected_all"
         else:
-            stats[active]["offers_accepted_by_any"] += 1
+            if acceptors:
+                stats[active]["offers_accepted_by_any"] += 1
             if (
                 replay_cursor < len(replay_entries)
                 and replay_entries[replay_cursor].get("event") == "trade_confirm"
@@ -1467,32 +2026,97 @@ def play_arena_game(
                 add_tel(active, c_entry.get("telemetry", {}))
                 p_name = c_entry.get("partner")
                 partner = COLOR_BY_VALUE[p_name] if p_name else None
+                resolution = str(
+                    c_entry.get("resolution") or ("original" if partner is not None else "cancel")
+                )
                 t_status = str(c_entry.get("status", "completed" if partner else "cancelled"))
+                c_msg = str(c_entry.get("message") or "")
+                c_note = c_entry.get("note")
+                ev_c_lbl = (
+                    "trade_accept_counter"
+                    if resolution == "counter"
+                    else ("trade_confirm" if resolution == "original" else "trade_cancel")
+                )
+                apply_seat_extras(active, state.num_turns, ev_c_lbl, c_msg, c_note)
             else:
                 c_rng = random.Random(derive_seed("v2_confirm", game_id, step_num))
-                partner, confirm_tel = seat_p.choose_trade_confirm(
-                    game, active, offer, acceptors, trade_ledger, c_rng, tracker, step_num
+                resolution, partner, confirm_tel, c_msg, c_note = seat_p.choose_trade_confirm(
+                    game,
+                    active,
+                    offer,
+                    acceptors,
+                    trade_ledger,
+                    c_rng,
+                    tracker,
+                    step_num,
+                    affordable_counters=affordable_counters,
+                    unaffordable_counters=unaffordable_counters,
+                    responder_messages=responder_messages,
+                    table_talk=table_talk,
+                    private_note=private_notes[active],
                 )
                 add_tel(active, confirm_tel)
-                t_status = "completed" if partner is not None else "cancelled"
-                _append_log(
-                    decision_log_path,
-                    {
-                        "step": step_num,
-                        "event": "trade_confirm",
-                        "turn": state.num_turns,
-                        "color": active.value,
-                        "partner": partner.value if partner is not None else None,
-                        "status": t_status,
-                        "telemetry": confirm_tel,
-                    },
+                if resolution == "cancel" or partner is None:
+                    resolution = "cancel"
+                    partner = None
+                    t_status = "cancelled"
+                else:
+                    t_status = "completed"
+                ev_c_lbl = (
+                    "trade_accept_counter"
+                    if resolution == "counter"
+                    else ("trade_confirm" if resolution == "original" else "trade_cancel")
                 )
+                applied_c_msg = apply_seat_extras(active, state.num_turns, ev_c_lbl, c_msg, c_note)
 
-            if partner is not None:
+                ex_g: Optional[List[int]] = None
+                ex_a: Optional[List[int]] = None
+                if resolution == "original" and partner is not None:
+                    ex_g = list(offer.give)
+                    ex_a = list(offer.ask)
+                elif resolution == "counter" and partner is not None:
+                    ctr_r = counter_by_responder[partner]
+                    assert ctr_r.counter_ask is not None and ctr_r.counter_give is not None
+                    ex_g = list(ctr_r.counter_ask)
+                    ex_a = list(ctr_r.counter_give)
+
+                c_log: Dict[str, Any] = {
+                    "step": step_num,
+                    "event": "trade_confirm",
+                    "turn": state.num_turns,
+                    "color": active.value,
+                    "resolution": resolution,
+                    "partner": partner.value if partner is not None else None,
+                    "status": t_status,
+                    "telemetry": confirm_tel,
+                }
+                if ex_g is not None and ex_a is not None:
+                    c_log["executed_give"] = ex_g
+                    c_log["executed_ask"] = ex_a
+                if applied_c_msg:
+                    c_log["message"] = applied_c_msg
+                if c_note is not None:
+                    c_log["note"] = c_note
+                _append_log(decision_log_path, c_log)
+
+            if partner is not None and resolution == "original":
                 commit_domestic_trade(game, offer, partner)
+                executed_give = offer.give
+                executed_ask = offer.ask
                 stats[active]["trades_confirmed_as_offerer"] += 1
                 stats[partner]["trades_confirmed_as_partner"] += 1
-                prior_offers.clear()
+                clear_hand_change_caches()
+            elif partner is not None and resolution == "counter":
+                ctr_r = counter_by_responder[partner]
+                assert ctr_r.counter_give is not None and ctr_r.counter_ask is not None
+                execute_counter_swap(game, active, partner, ctr_r.counter_give, ctr_r.counter_ask)
+                executed_give = ctr_r.counter_ask
+                executed_ask = ctr_r.counter_give
+                stats[active]["trades_confirmed_as_offerer"] += 1
+                stats[partner]["trades_confirmed_as_partner"] += 1
+                stats[active]["counters_accepted_as_offerer"] += 1
+                stats[partner]["counters_accepted_as_responder"] += 1
+                clear_hand_change_caches()
 
         trade_ledger.append(
             TradeRecord(
@@ -1501,6 +2125,9 @@ def play_arena_game(
                 responses=responses,
                 partner=partner,
                 status=t_status,
+                resolution=resolution,
+                executed_give=executed_give,
+                executed_ask=executed_ask,
             )
         )
         step_num += 1
@@ -1523,7 +2150,7 @@ def play_arena_game(
         row["list_equiv_cost_usd"] = round(row["list_equiv_cost_usd"], 6)
         seat_results.append(row)
 
-    return {
+    out_game: Dict[str, Any] = {
         "game_id": game_id,
         "board_seed": board_seed,
         "enable_trading": enable_trading,
@@ -1533,20 +2160,23 @@ def play_arena_game(
         "winner_agent": player_by_color[winner].label if winner is not None else None,
         "total_trades_offered": len(trade_ledger),
         "total_trades_completed": sum(1 for t in trade_ledger if t.status == "completed"),
+        "total_counters_made": sum(int(r["counters_made"]) for r in seat_results),
+        "total_counters_completed": sum(
+            1 for t in trade_ledger if t.status == "completed" and t.resolution == "counter"
+        ),
         "elapsed_s": round(elapsed_s, 3),
         "total_cost_usd": round(sum(r["cost_usd"] for r in seat_results), 6),
         "seats": seat_results,
         "trade_ledger": [t.to_dict() for t in trade_ledger],
         "final_snapshot": GameSnapshot.from_game(game).to_dict(),
     }
+    if enable_chat:
+        out_game["table_talk"] = table_talk
+    return out_game
 
 
 def summarize_arena_blocks(games: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Aggregate completed Williams-square blocks into per-agent block-level metrics.
-
-    Requires rotations {0, 1, 2, 3} for a complete block. Excludes incomplete blocks from
-    headline standings, while still reporting overall completed-game totals for paused runs.
-    """
+    """Aggregate completed Williams-square blocks into per-agent block-level metrics."""
     by_block: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
     for g in games:
         by_block[int(g.get("block_index", 0))].append(g)
@@ -1604,6 +2234,8 @@ def summarize_arena_blocks(games: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         acc_any = sum(int(r["offers_accepted_by_any"]) for r in rows)
         conf_off = sum(int(r["trades_confirmed_as_offerer"]) for r in rows)
         conf_part = sum(int(r["trades_confirmed_as_partner"]) for r in rows)
+        ctrs_made = sum(int(r.get("counters_made", 0)) for r in rows)
+        ctrs_acc_resp = sum(int(r.get("counters_accepted_as_responder", 0)) for r in rows)
         standings.append(
             {
                 "agent": name,
@@ -1619,11 +2251,18 @@ def summarize_arena_blocks(games: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                 "offer_accept_rate": round(acc_any / offers, 4) if offers else 0.0,
                 "trades_as_offerer_per_game": round(conf_off / max(1, n), 2),
                 "trades_as_partner_per_game": round(conf_part / max(1, n), 2),
+                "counters_per_game": round(ctrs_made / max(1, n), 2),
+                "counter_accept_rate": round(ctrs_acc_resp / ctrs_made, 4) if ctrs_made else 0.0,
+                "chat_messages_per_game": round(
+                    sum(int(r.get("chat_messages_sent", 0)) for r in rows) / max(1, n), 2
+                ),
                 "calls_per_game": round(sum(int(r["calls"]) for r in rows) / max(1, n), 1),
                 "retries": sum(int(r.get("retries", 0)) for r in rows),
                 "truncations": sum(int(r.get("truncations", 0)) for r in rows),
                 "invalid_moves": sum(int(r["invalid_moves"]) for r in rows),
                 "invalid_trades": sum(int(r["invalid_trades"]) for r in rows),
+                "dropped_messages": sum(int(r.get("dropped_messages", 0)) for r in rows),
+                "dropped_notes": sum(int(r.get("dropped_notes", 0)) for r in rows),
                 "total_cost_usd": round(sum(float(r["cost_usd"]) for r in rows), 4),
                 "total_list_equiv_cost_usd": round(
                     sum(float(r["list_equiv_cost_usd"]) for r in rows), 4
@@ -1654,6 +2293,20 @@ def summarize_arena_blocks(games: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         )
         if complete_games
         else 0.0,
+        "mean_counters_made_per_game": round(
+            sum(int(g.get("total_counters_made", 0)) for g in complete_games)
+            / max(1, len(complete_games)),
+            2,
+        )
+        if complete_games
+        else 0.0,
+        "mean_counters_completed_per_game": round(
+            sum(int(g.get("total_counters_completed", 0)) for g in complete_games)
+            / max(1, len(complete_games)),
+            2,
+        )
+        if complete_games
+        else 0.0,
         "total_invalid_moves": sum(int(s.get("invalid_moves", 0)) for s in all_seats),
         "total_invalid_trades": sum(int(s.get("invalid_trades", 0)) for s in all_seats),
         "total_truncations": sum(int(s.get("truncations", 0)) for s in all_seats),
@@ -1665,6 +2318,57 @@ def summarize_arena_blocks(games: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
 def _manifest_config_hash(cfg: Dict[str, Any]) -> str:
     canonical = json.dumps(cfg, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def build_arena_manifest_config(
+    agent_specs: Sequence[str],
+    start_seed: int,
+    enable_trading: bool,
+    max_offers_per_turn: int,
+    max_cards_per_side: int,
+    max_turns: int,
+    max_tokens: int,
+    effort: Optional[str],
+    free_tier: bool,
+    bot_propose_margin: float,
+    enable_counter_offers: bool = False,
+    enable_chat: bool = False,
+    enable_notes: bool = False,
+    bot_counter_margin: float = BOT_COUNTER_MARGIN_DEFAULT,
+    ollama_num_ctx: Optional[int] = None,
+) -> Tuple[Dict[str, Any], str, str]:
+    """Build `(manifest_cfg, prompt_version, config_hash)` preserving exact v2.0 hashes when v2.1 flags are off."""
+    any_v21 = bool(enable_counter_offers or enable_chat or enable_notes)
+    prompt_ver = V2_FEATURE_PROMPT_VERSION if any_v21 else V2_PROMPT_VERSION
+    manifest_cfg: Dict[str, Any] = {
+        "agent_specs": list(agent_specs),
+        "start_seed": int(start_seed),
+        "enable_trading": bool(enable_trading),
+        "max_offers_per_turn": int(max_offers_per_turn),
+        "max_cards_per_side": int(max_cards_per_side),
+        "max_turns": int(max_turns),
+        "max_tokens": int(max_tokens),
+        "effort": effort,
+        "free_tier": bool(free_tier),
+        "bot_propose_margin": float(bot_propose_margin),
+        "prompt_version": prompt_ver,
+    }
+    if any_v21:
+        feat: Dict[str, Any] = {
+            "counter_offers": bool(enable_counter_offers),
+            "chat": bool(enable_chat),
+            "notes": bool(enable_notes),
+            "max_chat_len": MAX_CHAT_LEN,
+            "max_note_len": MAX_NOTE_LEN,
+            "trade_ledger_window": TRADE_LEDGER_WINDOW,
+            "table_talk_window": TABLE_TALK_WINDOW,
+        }
+        if enable_counter_offers:
+            feat["bot_counter_margin"] = float(bot_counter_margin)
+        manifest_cfg["features"] = feat
+    if ollama_num_ctx is not None:
+        manifest_cfg["ollama_num_ctx"] = int(ollama_num_ctx)
+    return (manifest_cfg, prompt_ver, _manifest_config_hash(manifest_cfg))
 
 
 def run_williams_arena(
@@ -1681,6 +2385,11 @@ def run_williams_arena(
     min_interval_s: float = 0.0,
     allow_unpriced: bool = False,
     bot_propose_margin: float = BOT_PROPOSE_MARGIN_DEFAULT,
+    bot_counter_margin: float = BOT_COUNTER_MARGIN_DEFAULT,
+    enable_counter_offers: bool = False,
+    enable_chat: bool = False,
+    enable_notes: bool = False,
+    ollama_num_ctx: Optional[int] = None,
     max_budget_usd: Optional[float] = 50.0,
     out_dir: Optional[Path] = None,
     verify_invariants_each_step: bool = False,
@@ -1689,23 +2398,28 @@ def run_williams_arena(
     """Run `num_blocks` Williams-square 4-game matched blocks with manifest protection and full resume."""
     if len(agent_specs) != 4:
         raise ValueError("Williams arena requires exactly 4 agent specs")
+    if enable_counter_offers and not enable_trading:
+        raise ValueError("--counter-offers cannot be enabled when --no-trading is set")
+    if ollama_num_ctx is not None and ollama_num_ctx < 1:
+        raise ValueError("--ollama-num-ctx must be a positive integer")
 
-    # Manifest config (excludes `num_blocks` and transport pacing `min_interval_s` so runs can
-    # extend blocks or slow down after rate limits without changing gameplay semantics).
-    manifest_cfg = {
-        "agent_specs": list(agent_specs),
-        "start_seed": int(start_seed),
-        "enable_trading": bool(enable_trading),
-        "max_offers_per_turn": int(max_offers_per_turn),
-        "max_cards_per_side": int(max_cards_per_side),
-        "max_turns": int(max_turns),
-        "max_tokens": int(max_tokens),
-        "effort": effort,
-        "free_tier": bool(free_tier),
-        "bot_propose_margin": float(bot_propose_margin),
-        "prompt_version": V2_PROMPT_VERSION,
-    }
-    config_hash = _manifest_config_hash(manifest_cfg)
+    manifest_cfg, prompt_ver, config_hash = build_arena_manifest_config(
+        agent_specs=agent_specs,
+        start_seed=start_seed,
+        enable_trading=enable_trading,
+        max_offers_per_turn=max_offers_per_turn,
+        max_cards_per_side=max_cards_per_side,
+        max_turns=max_turns,
+        max_tokens=max_tokens,
+        effort=effort,
+        free_tier=free_tier,
+        bot_propose_margin=bot_propose_margin,
+        enable_counter_offers=enable_counter_offers,
+        enable_chat=enable_chat,
+        enable_notes=enable_notes,
+        bot_counter_margin=bot_counter_margin,
+        ollama_num_ctx=ollama_num_ctx,
+    )
 
     # Validate & construct seats BEFORE touching or claiming `out_dir`.
     counts: Dict[str, int] = defaultdict(int)
@@ -1729,6 +2443,11 @@ def run_williams_arena(
                 min_interval_s=min_interval_s,
                 allow_unpriced=allow_unpriced,
                 bot_propose_margin=bot_propose_margin,
+                bot_counter_margin=bot_counter_margin,
+                enable_counter_offers=enable_counter_offers,
+                enable_chat=enable_chat,
+                enable_notes=enable_notes,
+                ollama_num_ctx=ollama_num_ctx,
             )
         )
 
@@ -1764,8 +2483,8 @@ def run_williams_arena(
             manifest_path.write_text(
                 json.dumps(
                     {
-                        "schema_version": "2.0",
-                        "prompt_version": V2_PROMPT_VERSION,
+                        "schema_version": "2.1" if (enable_counter_offers or enable_chat or enable_notes) else "2.0",
+                        "prompt_version": prompt_ver,
                         "config_hash": config_hash,
                         "config": manifest_cfg,
                     },
@@ -1782,11 +2501,9 @@ def run_williams_arena(
         for g in _load_jsonl(games_jsonl, repair_torn_tail=True):
             completed_by_id[g["game_id"]] = g
 
-    # Seed budget tracker from `calls.jsonl` (includes completed games, partial games, and failed retries!).
     prior_calls = _load_jsonl(calls_jsonl, repair_torn_tail=True) if calls_jsonl else []
     spent_usd_ref = [sum(float(c.get("cost_usd", 0.0)) for c in prior_calls)]
 
-    # Build exact list of requested game IDs for this run.
     requested_schedule: List[Tuple[int, int, int, Tuple[int, int, int, int], str]] = []
     for b_idx in range(num_blocks):
         board_seed = start_seed + b_idx
@@ -1813,6 +2530,9 @@ def run_williams_arena(
                 max_offers_per_turn=max_offers_per_turn,
                 max_cards_per_side=max_cards_per_side,
                 max_turns=max_turns,
+                enable_counter_offers=enable_counter_offers,
+                enable_chat=enable_chat,
+                enable_notes=enable_notes,
                 decision_log_path=dlog,
                 calls_log_path=calls_jsonl,
                 max_budget_usd=max_budget_usd,
@@ -1836,14 +2556,13 @@ def run_williams_arena(
                 f"[{done_cnt}/{total_target}] {game_id}: winner={g_res['winner_agent']} "
                 f"({g_res['winner_color']}) turns={g_res['turns']} "
                 f"trades={g_res['total_trades_completed']}/{g_res['total_trades_offered']} "
+                f"counters={g_res['total_counters_completed']}/{g_res['total_counters_made']} "
                 f"cost=${g_res['total_cost_usd']:.4f}"
             )
 
-    # Summarize ONLY the games requested by this run.
     ordered_games = [completed_by_id[gid] for gid in target_game_ids if gid in completed_by_id]
     summary = summarize_arena_blocks(ordered_games)
 
-    # Include real call-ledger spend (covers retries & partial games) and partial-game count.
     all_calls = _load_jsonl(calls_jsonl, repair_torn_tail=True) if calls_jsonl else []
     target_set = set(target_game_ids)
     run_calls = [c for c in all_calls if c.get("game_id") in target_set]
@@ -1854,13 +2573,18 @@ def run_williams_arena(
                 partial_games += 1
 
     summary["enable_trading"] = enable_trading
+    summary["enable_counter_offers"] = enable_counter_offers
+    summary["enable_chat"] = enable_chat
+    summary["enable_notes"] = enable_notes
     summary["config_hash"] = config_hash
     summary["paused_reason"] = paused_reason
     summary["partial_games_in_progress"] = partial_games
     summary["all_calls_count"] = len(run_calls)
-    summary["all_calls_cost_usd"] = round(
-        sum(float(c.get("cost_usd", 0.0)) for c in run_calls), 6
-    ) if run_calls else summary["total_cost_usd"]
+    summary["all_calls_cost_usd"] = (
+        round(sum(float(c.get("cost_usd", 0.0)) for c in run_calls), 6)
+        if run_calls
+        else summary["total_cost_usd"]
+    )
     summary["all_calls_list_equiv_cost_usd"] = round(
         sum(float(c.get("list_equiv_cost_usd", 0.0)) for c in run_calls), 6
     )
@@ -1868,8 +2592,8 @@ def run_williams_arena(
     summary["complete"] = (len(ordered_games) == total_target) and not paused_reason
 
     report = {
-        "schema_version": "2.0",
-        "prompt_version": V2_PROMPT_VERSION,
+        "schema_version": "2.1" if (enable_counter_offers or enable_chat or enable_notes) else "2.0",
+        "prompt_version": prompt_ver,
         "config_hash": config_hash,
         "config": {**manifest_cfg, "min_interval_s": float(min_interval_s), "num_blocks": num_blocks},
         "summary": summary,

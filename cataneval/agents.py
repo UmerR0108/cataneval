@@ -624,6 +624,7 @@ class OpenAICompatibleAgent(BaseAgent):
         output_cost_per_m: Optional[float] = None,
         allow_unpriced: bool = False,
         batch_pricing: bool = False,
+        ollama_num_ctx: Optional[int] = None,
     ) -> None:
         if api_key_env:
             load_keys_env()
@@ -634,6 +635,7 @@ class OpenAICompatibleAgent(BaseAgent):
         self.temperature = temperature
         self.effort = effort
         self.batch_pricing = batch_pricing
+        self.ollama_num_ctx = ollama_num_ctx
         is_local = provider_label == "ollama" or "localhost" in base_url or "127.0.0.1" in base_url
         self.input_cost_per_m, self.output_cost_per_m = _resolve_pricing(
             model,
@@ -657,6 +659,48 @@ class OpenAICompatibleAgent(BaseAgent):
             "batch_pricing": self.batch_pricing,
             "prompt_version": PROMPT_VERSION,
         }
+
+    def build_ollama_native_request(
+        self, sys_prompt: str, user_prompt: str
+    ) -> Tuple[str, Dict[str, str], Dict[str, Any]]:
+        """Build a native Ollama `/api/chat` request so `options.num_ctx` is honored."""
+        if self.ollama_num_ctx is None:
+            raise ValueError("build_ollama_native_request requires ollama_num_ctx to be set")
+        if int(self.ollama_num_ctx) < 1:
+            raise ValueError("ollama_num_ctx must be a positive integer")
+        base = self.base_url.rstrip("/")
+        if "/v1/" in base:
+            root_url = base.split("/v1/", 1)[0]
+        elif base.endswith("/v1"):
+            root_url = base[:-3]
+        else:
+            root_url = base
+        url = f"{root_url.rstrip('/')}/api/chat"
+        headers = {"Content-Type": "application/json"}
+        opts: Dict[str, Any] = {
+            "num_ctx": int(self.ollama_num_ctx),
+            "num_predict": int(self.max_tokens),
+        }
+        if self.temperature is not None:
+            opts["temperature"] = self.temperature
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "stream": False,
+            "options": opts,
+        }
+        if self.effort is not None:
+            eff = self.effort.strip().lower()
+            if eff == "none":
+                payload["think"] = False
+            elif eff in ("low", "medium", "high"):
+                payload["think"] = eff
+            else:
+                payload["think"] = True
+        return url, headers, payload
 
     def build_payload(self, sys_prompt: str, user_prompt: str) -> Dict[str, Any]:
         reasoning = self.provider_label == "openai" and _is_openai_reasoning_model(self.model)
@@ -844,6 +888,7 @@ def create_agent(
     free_tier: bool = False,
     batch_pricing: bool = False,
     min_interval_s: float = 0.0,
+    ollama_num_ctx: Optional[int] = None,
 ) -> BaseAgent:
     """Instantiate an agent from a CLI spec string.
 
@@ -921,6 +966,7 @@ def create_agent(
             input_cost_per_m=0.0,
             output_cost_per_m=0.0,
             allow_unpriced=True,
+            ollama_num_ctx=ollama_num_ctx,
         )
     if provider == "gemini":
         return GeminiAgent(

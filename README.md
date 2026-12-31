@@ -1,4 +1,4 @@
-# CatanEval (v1 & v2.0)
+# CatanEval (v1 & v2.1)
 
 **CatanEval v1** is a 300-position Settlers of Catan decision benchmark for LLMs.
 
@@ -134,22 +134,45 @@ While **v1** isolates pure tactical Catan in 300 frozen positions, **v2.0** runs
   - `decisions/<game_id>.jsonl` logs every phase (`discard`, `move`, `trade_offer`, per-responder `trade_response`, `trade_confirm`) with `flush + fsync` and automatic torn-tail truncation on load.
   - `calls.jsonl` records every individual LLM call (including failed retries, `raw_response`, `stop_reason`, `resolved_model`, truncations, and cash cost) as it returns; quota, API, and pre-call worst-case budget stops pause cleanly with zero fallback moves.
 
-### Bot Validation (Gate 1 & Gate 2)
-- **Unit & regression suite:** 40/40 tests passing (`tests/test_cataneval.py` + `tests/test_v2_arena.py`), covering hidden-info invariance on trade responder prompts, 4-seat swap commits, torn-log double-resumes, mid-trade phase interrupts, failed-retry cost/audit accounting, manifest config guards, and fenced-then-raw JSON parsing.
-- **Gate 1 (1,000-game `random_trade` stress test):** 151,710 offers, 41,057 completed trades, **0** card-conservation or negative-hand errors, and 100/100 exact snapshot replays.
-- **Gate 2 (Williams-square bot arena, 6 blocks = 24 games each, `bot_propose_margin=15.0`):**
-  - **Null check (`trade_value_fn` × 4, trading on):** balanced win shares (`29.2%`, `25.0%`, `25.0%`, `20.8%`), mean turns `81.1`, `0` truncated games, `4.8` offers/game per bot (`36%` accept rate, `6.17` completed trades/game).
-  - **Skill check (trading on):** `trade_value_fn` averaged `37.5%` win / `7.23` VP vs. non-trading `value_fn` `25.0%` / `6.17` VP vs. `random` `0.0%` / `2.67` VP.
+### v2.1 Negotiation & Local-Model Upgrades
+All v2.1 flags default to **off** so v2.0 commands and manifest hashes remain byte-for-byte compatible (`prompt_version=2.1` for v2.0; `2.2` when any v2.1 feature is active):
+- **Single-round counter-offers (`--counter-offers`, requires `--trading`):** Collected inside the parallel responder round (`give` = what responder gives, `ask` = what responder asks from the offerer). Offerer resolves with explicit `confirm` (original offer), `accept_counter` (affordable counter), or `cancel`. Unaffordable counters never leak in public ledgers (`NO DEAL` matches cancelled deals identically). `TradeValueFunctionBot` counter-offers cleanly using `--bot-counter-margin` (default `12.0`).
+- **Sanitized table-talk chat (`--chat`):** Optional `message` field (max 160 chars; NFKC-normalized, control/bidi/zero-width stripped, `<>{}` and backticks stripped, `=` runs collapsed) JSON-encoded with harness-assigned speaker color in a bounded 20-line `TABLE TALK` section marked as untrusted dialogue; non-trade moves capped at 1 message/turn.
+- **Private scratchpad notes (`--notes`):** Optional `note` field (max 500 chars, sanitized) persisted per seat across mid-game resumes and shown ONLY to its owner (`viewer == color`).
+- **Strict v2.1 JSON parser:** Rejects truncated stops and never descends into malformed outer JSON objects (preventing quoted/nested chat injections from flipping actions), while using `strict=False` for raw newlines inside strings.
+- **Native Ollama context sizing (`--ollama-num-ctx`, e.g. `16384`):** Routes Ollama seats through native `/api/chat` with `options.num_ctx`, `options.num_predict`, and `think: false` for `--effort none`, fixing Ollama's default 4096 context ceiling.
+
+### Validation & Gate 3 Pilot Results
+- **Unit & regression suite:** 52/52 tests passing (`test_cataneval.py`, `test_v2_arena.py`, `test_v21_negotiation.py`), covering golden v2.0 manifest hashes, Blocker 1 malformed-chat parser defense, sanitizer fuzzing, 4-seat counter swaps, end-to-end affordability-leak invariance, hidden-info note fuzzing, and exact prompt-resume verification across move, offer, response, and confirm events.
+- **Stress tests:** 1,000 v2.0 `random_trade` games (41,057 swaps) + 200 v2.1 `random_trade` games with `--counter-offers --chat --notes` enabled (exercising 6,411 original + 7,418 counter swaps and full responder polling; bots emit empty chat/notes) — **0** card-conservation, negative-hand, or snapshot-replay errors.
+- **100-game matched 2v2 bot baseline (25 Williams blocks, seeds `8500–8524`, `trade_value_fn`×2 vs. `value_fn`×2):**
+  - **Trading ON:** `60–40` wins (`+10.0 pp`/seat, `t=+3.10`, **`p=0.0049`**, `+0.43 VP` `p=0.0029`).
+  - **Trading OFF:** `48–52` wins (`-2.0 pp`/seat, `p=0.425`, null).
+  - **Difference-in-Differences (ON − OFF):** **`+12.0 pp`/seat** (`p=0.0047`).
+- **Gate 3 live LLM pilots (v2.0, seed `9000`, 4 games vs. 3 `trade_value_fn` bots):**
+  - **Gemini 3.8 Flash:** **2/4 wins (50%)**, **9.25 mean VP**, **1.50 mean placement**, **303/303 valid JSON (100%)**, 0 truncations, 18.75 offers/G, 4.75 O / 0.50 P trades/G, **`$1.34` total**.
+  - **Local Gemma4 12B (`--effort none`, default 4096 ctx):** 0/4 wins, 5.75 mean VP, 2.88 mean placement, 18 truncations (all from Ollama's 4096 default `num_ctx`, fixed by `--ollama-num-ctx 16384`), `$0.00`.
 
 ### Running the v2 Arena
 
 ```bash
-# Bot arena (6 Williams blocks = 24 matched games, trading enabled)
-PYTHONHASHSEED=0 .venv/bin/python -m cataneval arena   --seats trade_value_fn,trade_value_fn,value_fn,random   --blocks 6 --start-seed 8100 --trading --out results/v2_bots_trade
+# Bot arena (25 Williams blocks = 100 matched games, trading enabled)
+PYTHONHASHSEED=0 .venv/bin/python -m cataneval arena \
+  --seats trade_value_fn,trade_value_fn,value_fn,value_fn \
+  --blocks 25 --start-seed 8500 --trading --out results/v2_bots_100_trade
 
-# Mixed LLM + 3 trade bots (1 Williams block = 4 games, pre-call budget capped)
-PYTHONHASHSEED=0 .venv/bin/python -m cataneval arena   --seats gemini:gemini-3.8-flash,trade_value_fn,trade_value_fn,trade_value_fn   --blocks 1 --start-seed 9000 --trading --max-tokens 4096 --max-budget-usd 3.00   --out results/v2_pilot_gemini
+# v2.1 negotiation mode (counter-offers + chat + private notes)
+PYTHONHASHSEED=0 .venv/bin/python -m cataneval arena \
+  --seats gemini:gemini-3.8-flash,trade_value_fn,trade_value_fn,trade_value_fn \
+  --blocks 1 --start-seed 9000 --trading --counter-offers --chat --notes \
+  --max-tokens 6144 --max-budget-usd 4.00 --out results/v21_pilot_gemini
+
+# Local Ollama with 16k native context (eliminates 4096 ctx truncations)
+PYTHONHASHSEED=0 .venv/bin/python -m cataneval arena \
+  --seats ollama:gemma4:12b,trade_value_fn,trade_value_fn,trade_value_fn \
+  --blocks 1 --start-seed 9000 --trading --counter-offers --effort none \
+  --max-tokens 1536 --ollama-num-ctx 16384 --out results/v21_pilot_gemma4
 ```
 
-### Deferred to v2.1+
-Table-talk chat, counter-offers (reserved in the v2 response schema), private scratchpad notes, multi-table Elo/Plackett-Luce ratings (once >4 models rotate through tables), and leader-feeding metrics.
+### Deferred to v2.2+
+Multi-table Elo/Plackett-Luce ratings (once >4 models rotate through tables) and leader-feeding metrics.

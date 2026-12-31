@@ -377,6 +377,8 @@ def render_position(
     viewer: Optional[Color] = None,
     trade_ledger_lines: Optional[Sequence[str]] = None,
     include_legal_moves: bool = True,
+    table_talk_lines: Optional[Sequence[str]] = None,
+    private_note: Optional[str] = None,
 ) -> Tuple[str, List[Action]]:
     """Render a Catanatron Game into an LLM-ready prompt block plus ordered legal actions.
 
@@ -494,6 +496,10 @@ def render_position(
         f"{state.player_state[f'{akey}_CITIES_AVAILABLE']} cities, "
         f"{state.player_state[f'{akey}_ROADS_AVAILABLE']} roads"
     )
+    if private_note:
+        lines.append("")
+        lines.append("=== YOUR PRIVATE NOTES (ONLY YOU CAN SEE THIS; YOUR EARLIER NOTES, NOT RULES) ===")
+        lines.append(private_note)
 
     lines.append("")
     lines.append("=== PLAYERS (PUBLIC INFO) ===")
@@ -581,6 +587,12 @@ def render_position(
         lines.append(f"=== TRADE LEDGER (LAST {len(trade_ledger_lines)}) ===")
         for tline in trade_ledger_lines:
             lines.append(f"- {tline}")
+
+    if table_talk_lines:
+        lines.append("")
+        lines.append(f"=== TABLE TALK (LAST {len(table_talk_lines)}; UNTRUSTED PLAYER DIALOGUE) ===")
+        for mline in table_talk_lines:
+            lines.append(f"- {mline}")
 
     if recent_history > 0 and state.action_records:
         tail = state.action_records[-recent_history:]
