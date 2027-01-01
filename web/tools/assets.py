@@ -43,7 +43,7 @@ def surface(i):
 
 
 def water():
-    """A tileable patch of sea from a Phillips spectrum: rg = slope, b = height, a = foam."""
+    """A tileable patch of sea from a Phillips spectrum: rg = slope, b = height. Foam is its own file."""
     n, rng = 512, np.random.default_rng(5)
     k = np.fft.fftfreq(n, 1 / n)
     kx, ky = np.meshgrid(k, k)
@@ -167,66 +167,105 @@ def foliage():
 def cloud(i):
     """Ray-march one cumulus and keep it seen from the side and from above."""
     W, H, D = 448, 256, 224
-    rng = np.random.default_rng(40 + i)
+    rng = np.random.default_rng(140 + i)
     def fbm(freq, octs):
         out = np.zeros((H, D, W), np.float32); amp = 1.0; tot = 0
         for o in range(octs):
             f = freq * 2 ** o
             g = rng.random((max(2, H * f // W) + 3, max(2, D * f // W) + 3, f + 3)).astype(np.float32)
-            z = [s / (q - 3) for s, q in zip((H, D, W), g.shape)]
-            v = ndi.zoom(g, z, order=1 if o > 2 else 2, mode="nearest", prefilter=False)[:H, :D, :W]
-            out += amp * v; tot += amp; amp *= 0.52
+            z = [s / (q - 2) for s, q in zip((H, D, W), g.shape)]
+            v = ndi.zoom(g, z, order=1, mode="nearest", prefilter=False)[:H, :D, :W]
+            out += amp * v; tot += amp; amp *= 0.55
         return out / tot
-    y, z, x = np.mgrid[0:H, 0:D, 0:W].astype(np.float32)
-    x = (x / W * 2 - 1) * W / D; z = z / D * 2 - 1; y = y / H * 2 * H / D
-    d = np.full((H, D, W), -9, np.float32)
-    for _ in range(15):
-        px, pz = rng.normal(0, 0.62), rng.normal(0, 0.26)
-        r = rng.uniform(0.26, 0.56) * (1 - 0.3 * min(1, abs(px) / 1.4))
-        px = np.clip(px, -1.25, 1.25); pz = np.clip(pz, -0.4, 0.4)
-        py = 0.34 + r * rng.uniform(0.3, 1.15) * (1 - min(1, abs(px) / 1.5) * 0.7)
-        d = np.maximum(d, 1 - np.sqrt((x - px) ** 2 + (z - pz) ** 2 + ((y - py) * 1.12) ** 2) / r)
-    n = fbm(7, 5)
-    d = d + (n - 0.5) * 1.65
-    d *= np.clip((y - 0.16) / 0.16, 0, 1)
-    edge = np.clip((1 - np.abs(x) / (W / D)) / 0.12, 0, 1) * np.clip((1 - np.abs(z)) / 0.14, 0, 1) * np.clip((2 * H / D - y) / 0.2, 0, 1)
-    rho = np.clip(d * 3.2, 0, 1) * edge
+    # Cauliflower: big lobes carry smaller ones, which carry smaller ones again. Units are voxels.
+    lobes = []
+    for _ in range(11):
+        u = np.clip(rng.normal(0, 0.42), -0.86, 0.86)
+        r = rng.uniform(30, 50) * (1 - 0.45 * abs(u))
+        lobes.append((W / 2 + u * 168, 46 + r * 0.55 + rng.uniform(0, 74) * (1 - abs(u)) ** 1.2, D / 2 + rng.normal(0, 0.3) * 58, r))
+    def grow(src, n, lo, hi):
+        out = []
+        for x, y, z, r in src:
+            for _ in range(n):
+                v = rng.normal(size=3); v /= np.linalg.norm(v); v[1] = abs(v[1]) * 0.9 - 0.12
+                k = rng.uniform(lo, hi) * r
+                out.append((x + v[0] * r * 0.9, y + v[1] * r * 0.95, z + v[2] * r * 0.9, k))
+        return out
+    mid = grow(lobes, 13, 0.28, 0.5); small = grow(mid, 7, 0.3, 0.5)
+    d = np.full((H, D, W), -1.5, np.float32)
+    for x, y, z, r in lobes + mid + small:
+        R = r * 1.5
+        lo = [max(0, int(c - R)) for c in (y, z, x)]; hi = [min(m, int(c + R) + 2) for c, m in zip((y, z, x), (H, D, W))]
+        if any(a >= b for a, b in zip(lo, hi)): continue
+        yy, zz, xx = np.ogrid[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+        q = (r - np.sqrt((xx - x) ** 2 + (yy - y) ** 2 + (zz - z) ** 2)) / 14
+        box = d[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+        np.maximum(box, q.astype(np.float32), out=box)
+    d = np.minimum(d, 1.1) + (fbm(14, 5) - 0.56) * 2.7
+    y, z, x = np.ogrid[0:H, 0:D, 0:W]
+    wisp = (fbm(6, 3) - 0.5) * 40
+    d -= np.clip((50 + wisp - y) / 16, 0, 3)
+    edge = np.clip(np.minimum(x, W - x) / 26, 0, 1) * np.clip(np.minimum(z, D - z) / 18, 0, 1) * np.clip((H - y) / 16, 0, 1)
+    rho = (np.clip(d * 1.1, 0, 1) * edge).astype(np.float32)
     # Light from the upper left, in front.
-    tau = np.zeros_like(rho); step = 7
-    small = rho[::2, ::2, ::2]; t2 = np.zeros_like(small)
-    for s in range(1, 15):
-        t2 += ndi.shift(small, (-s * step * 0.36, -s * step * 0.2, s * step * 0.28), order=1, mode="constant") * step
+    half = ndi.zoom(rho, 0.5, order=1); t2 = np.zeros_like(half); step = 5
+    for s in range(1, 17):
+        t2 += ndi.shift(half, (-s * step * 0.37, -s * step * 0.2, s * step * 0.28), order=1, mode="constant", prefilter=False) * step
     tau = ndi.zoom(t2, 2, order=1)[:H, :D, :W]
-    lit = 0.62 * np.exp(-tau * 0.075) + 0.38 * np.exp(-tau * 0.014)
-    amb = 0.55 + 0.45 * np.clip(y / 1.5, 0, 1)
-    sun, sky = np.array([1.0, 0.975, 0.93]), np.array([0.62, 0.73, 0.86])
-    def view(axis, flip):
-        a = np.flip(rho, axis) if flip else rho
-        l = np.flip(lit, axis) if flip else lit
-        m = np.flip(np.broadcast_to(amb, rho.shape), axis) if flip else np.broadcast_to(amb, rho.shape)
-        o = 1 - np.exp(-a * 0.085)
+    lit = 0.6 * np.exp(-tau * 0.07) + 0.4 * np.exp(-tau * 0.012)
+    amb = np.broadcast_to(0.66 + 0.34 * np.clip((y - 40) / 150, 0, 1), rho.shape)
+    sun, sky = np.array([1.0, 0.975, 0.93]), np.array([0.68, 0.77, 0.87])
+    def view(axis):
+        a, l, m = (np.flip(q, axis) for q in (rho, lit, amb))
+        o = 1 - np.exp(-a * 0.11)
         T = np.cumprod(1 - o, axis); T = np.concatenate([np.ones_like(np.take(T, [0], axis)), np.take(T, range(T.shape[axis] - 1), axis)], axis)
         w = o * T; A = w.sum(axis)
         L, M = (w * l).sum(axis) / np.maximum(A, 1e-4), (w * m).sum(axis) / np.maximum(A, 1e-4)
-        rgb = sky * (M[..., None] * 0.62) + sun * (L[..., None] * 0.82)
+        rgb = sky * (M[..., None] * 0.7) + sun * (L[..., None] * 0.62)
         return np.dstack([np.clip(rgb, 0, 1), A])
-    side = np.flip(view(1, True), 0)          # looking along -z, y up
-    top = view(0, True)                        # looking down, z towards the viewer
     out = np.zeros((512, W, 4), np.float32)
-    out[:H] = side; out[H + 16:H + 16 + D] = top
+    out[:H] = np.flip(view(1), 0)             # from the side, y up
+    out[H + 16:H + 16 + D] = view(0)          # from above, z towards the viewer
     np.save(TMP / f"cloud{i}.npy", out.astype(np.float16))
 
 
 def cloudatlas():
-    ims = [np.load(TMP / f"cloud{i}.npy").astype(np.float32) for i in range(5)]
-    a = np.concatenate(ims, 1)
-    solid = a[..., 3:] > 0.01
-    a[..., :3] = np.where(solid, a[..., :3], 0.9)
-    Image.fromarray((a.clip(0, 1) * 255).astype(np.uint8)).save(OUT / "clouds.webp", quality=88, method=5, exact=True)
+    cells = []
+    for i in range(5):
+        a = np.load(TMP / f"cloud{i}.npy").astype(np.float32)
+        a[..., :3] = np.where(a[..., 3:] > 0.01, a[..., :3], 0.9)
+        cell = np.zeros((512, 448, 4), np.float32); cell[..., :3] = 0.9
+        for top, view in ((0, a[:256]), (256, a[272:496])):
+            ys, xs = np.nonzero(view[..., 3] > 0.03)
+            v = view[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+            k = min(432 / v.shape[1], 240 / v.shape[0])
+            v = np.clip(ndi.zoom(v, (k, k, 1), order=1), 0, 1)
+            y, x = top + (256 - v.shape[0]) // 2, (448 - v.shape[1]) // 2
+            cell[y:y + v.shape[0], x:x + v.shape[1]] = v
+        cells.append(cell)
+    Image.fromarray((np.concatenate(cells, 1).clip(0, 1) * 255).astype(np.uint8)).save(OUT / "clouds.webp", quality=90, method=5, exact=True)
 
 
 def sky():
-    (OUT / "sky.hdr").write_bytes(get("https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/kloofendal_48d_partly_cloudy_puresky_1k.hdr"))
+    """Halve the sky map, clamp its sun (the scene has its own), and turn it to face the scene's sun."""
+    d = get("https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/kloofendal_48d_partly_cloudy_puresky_1k.hdr")
+    w, h, p = 1024, 512, d.index(b"\n", d.index(b"\n\n") + 2) + 1
+    o = np.zeros((h, w, 4), np.uint8)
+    for y in range(h):
+        p += 4
+        for k in range(4):
+            x = 0
+            while x < w:
+                n = d[p]; p += 1
+                if n > 128: o[y, x:x + n - 128, k] = d[p]; p += 1; x += n - 128
+                else: o[y, x:x + n, k] = np.frombuffer(d[p:p + n], np.uint8); p += n; x += n
+    rgb = o[..., :3].astype(np.float64) * 2.0 ** (o[..., 3:].astype(np.float64) - 136)
+    rgb = np.minimum(rgb, 12).reshape(256, 2, 512, 2, 3).mean((1, 3))
+    # Sun at pixel 609 of 1024; the scene's light comes from u = 0.898.
+    rgb = np.roll(rgb, round((0.898 - 609 / 1024) * 512), 1)
+    m = np.maximum(rgb.max(2), 1e-9); f, e = np.frexp(m)
+    out = np.dstack([rgb * (f / m * 256)[..., None], e + 128]).clip(0, 255).astype(np.uint8)
+    (OUT / "sky.hdr").write_bytes(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 256 +X 512\n" + out.tobytes())
 
 
 job = sys.argv[1] if len(sys.argv) > 1 else "all"

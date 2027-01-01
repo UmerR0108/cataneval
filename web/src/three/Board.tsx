@@ -4,16 +4,17 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import type { BoardState, Coord, Geometry, Move, Tile } from "@/lib/data";
 import { cap } from "@/lib/data";
-import { STOP_NAMES, STOPS, goToSection, live, touch, useStore } from "@/lib/store";
-import { clay, decoMat, ghostMat, pieceMat, terrainMat, time } from "./materials";
+import { EXPLORE, STOP_NAMES, TERRAINS, goTo, touch, useStore } from "@/lib/store";
+import { decoMat, ghostMat, groundMat, leafMat, pieceMat, time } from "./materials";
 import { Pin } from "./pins";
 import { boatGeo, cityGeo, roadGeo, robberGeo, settlementGeo, type Seat } from "./pieces";
-import { R, S, TOKEN_Z, heightAt, rng, sheepGeo, slab, smooth, tileGeometry, type Terrain } from "./terrain";
+import { Bag, S, TEX, TOKEN_Z, box, heightAt, rng, sheepGeo, smooth, tileGeometry, type Terrain } from "./terrain";
 
-const slabMat = clay({ vertexColors: false, color: "#a98a5d" }, 0.4);
 const variantOf = (t: Tile) => (t.id * 7 + (t.number ?? 0)) % 3;
 export const xz = (p: [number, number]): [number, number] => [p[0] * S, p[1] * S];
-const TOKEN = new THREE.CylinderGeometry(1.72, 1.82, 0.26, 40);
+/** A turned wooden disc with a softened edge; the number is printed on a separate cap. */
+const TOKEN = new THREE.LatheGeometry([[1.8, 0], [1.84, 0.06], [1.84, 0.24], [1.79, 0.31], [1.7, 0.34], [1.66, 0.34]].map(([x, y]) => new THREE.Vector2(x, y)), 48);
+const CAP = new THREE.CircleGeometry(1.67, 48).rotateX(-Math.PI / 2).translate(0, 0.34, 0);
 
 const tokenTex = new Map<number, THREE.Texture>();
 function numberTexture(n: number) {
@@ -39,21 +40,30 @@ function numberTexture(n: number) {
   tokenTex.set(n, t);
   return t;
 }
-const tokenSide = new THREE.MeshStandardMaterial({ color: "#d3bd8d", roughness: 0.8 });
+const tokenSide = new THREE.MeshStandardMaterial({ color: "#c9ae7a", roughness: 0.7 });
+const capMats = new Map<number, THREE.Material>();
+export function capMat(n: number) {
+  let m = capMats.get(n);
+  if (!m) capMats.set(n, (m = new THREE.MeshStandardMaterial({ map: numberTexture(n), roughness: 0.68 })));
+  return m;
+}
 
 function Token({ tile, lit }: { tile: Tile; lit: boolean }) {
-  const ref = useRef<THREE.Mesh>(null!);
-  const mats = useMemo(() => [tokenSide, new THREE.MeshStandardMaterial({ map: numberTexture(tile.number!), roughness: 0.75 }), tokenSide], [tile.number]);
+  const ref = useRef<THREE.Group>(null!);
   useFrame(({ camera }, dt) => {
-    const m = ref.current, y = lit ? 1.5 + Math.sin(time.value * 3) * 0.12 : 0.16;
+    const m = ref.current, y = lit ? 1.5 + Math.sin(time.value * 3) * 0.12 : 0.01;
     m.position.y += (y - m.position.y) * Math.min(1, dt * 8);
     m.getWorldPosition(v0);
     // Numbers turn to stay readable as the board spins.
-    // The extra quarter turn lines up the cylinder cap's texture.
     const dx = camera.position.x - v0.x, dz = camera.position.z - v0.z;
-    m.rotation.y = Math.PI / 2 + (Math.hypot(dx, dz) < 4 ? 0 : Math.atan2(dx, dz));
+    m.rotation.y = Math.hypot(dx, dz) < 4 ? 0 : Math.atan2(dx, dz);
   });
-  return <mesh ref={ref} geometry={TOKEN} material={mats} position={[0, 0.16, TOKEN_Z]} castShadow receiveShadow />;
+  return (
+    <group ref={ref} position={[0, 0.01, TOKEN_Z]}>
+      <mesh geometry={TOKEN} material={tokenSide} castShadow receiveShadow />
+      <mesh geometry={CAP} material={capMat(tile.number!)} receiveShadow />
+    </group>
+  );
 }
 const v0 = new THREE.Vector3();
 
@@ -83,32 +93,37 @@ function Flock({ res, variant, story }: { res: Terrain; variant: number; story: 
   return <instancedMesh ref={ref} args={[flockGeo, decoMat, herd.length]} castShadow receiveShadow frustumCulled={false} />;
 }
 
-const sailMat = new THREE.MeshStandardMaterial({ color: "#efe6d2", roughness: 0.9, side: THREE.DoubleSide });
-const timberMat = new THREE.MeshStandardMaterial({ color: "#7c5c3d", roughness: 0.9 });
-const BOX = new THREE.BoxGeometry(1, 1, 1);
+const millGeo = (() => {
+  const b = new Bag();
+  b.add(new THREE.CylinderGeometry(0.62, 1.05, 3.2, 12), { p: [0, 1.6, 0] }, "#f0e8d6", { tex: TEX.wood });
+  b.add(new THREE.ConeGeometry(0.8, 0.95, 12), { p: [0, 3.6, 0] }, "#9a6450", { tex: TEX.roof });
+  b.add(box, { p: [0, 0.5, 0.95], s: [0.5, 1, 0.2] }, "#6d5440", { tex: TEX.wood });
+  return b.build();
+})();
+const sailGeo = (() => {
+  const b = new Bag();
+  for (let i = 0; i < 4; i++) {
+    const a = (i * Math.PI) / 2, at = (x: number, y: number): [number, number, number] => [x * Math.cos(a) - y * Math.sin(a), x * Math.sin(a) + y * Math.cos(a), 0];
+    b.add(box, { p: at(0, 1.1), r: [0, 0, a], s: [0.08, 2.2, 0.06] }, "#8a6a48", { tex: TEX.wood });
+    for (let k = 0; k < 5; k++) b.add(box, { p: at(0.22, 0.6 + k * 0.35), r: [0, 0, a], s: [0.44, 0.04, 0.05] }, "#8a6a48");
+    b.add(box, { p: at(0.22, 1.3), r: [0, 0, a], s: [0.4, 1.55, 0.02] }, "#efe6d2");
+  }
+  return b.build();
+})();
 function Windmill({ variant }: { variant: number }) {
-  const ref = useRef<THREE.Group>(null!);
+  const ref = useRef<THREE.Mesh>(null!);
   const [x, z] = variant === 1 ? [-4.6, -3.6] : [4.6, -2.6];
   const y = heightAt("WHEAT", variant, false, x, z);
   useFrame(() => { ref.current.rotation.z = time.value * 0.55; });
   return (
     <group position={[x, y, z]} rotation-y={variant * 0.5 - 0.3}>
-      <mesh position-y={1.6} castShadow receiveShadow><cylinderGeometry args={[0.62, 1.05, 3.2, 10]} /><meshStandardMaterial color="#ebe3d1" roughness={0.9} /></mesh>
-      <mesh position-y={3.6} castShadow><coneGeometry args={[0.8, 0.95, 10]} /><meshStandardMaterial color="#7a4a38" roughness={0.8} /></mesh>
-      <mesh position={[0, 0.5, 0.95]}><boxGeometry args={[0.5, 1, 0.2]} /><meshStandardMaterial color="#54402f" /></mesh>
-      <group ref={ref} position={[0, 3.05, 0.95]}>
-        {[0, 1, 2, 3].map((i) => (
-          <group key={i} rotation-z={(i * Math.PI) / 2}>
-            <mesh geometry={BOX} material={timberMat} position={[0, 1.1, 0]} scale={[0.08, 2.2, 0.06]} castShadow />
-            <mesh geometry={BOX} material={sailMat} position={[0.22, 1.3, 0]} scale={[0.42, 1.6, 0.03]} castShadow />
-          </group>
-        ))}
-      </group>
+      <mesh geometry={millGeo} material={decoMat} castShadow receiveShadow />
+      <mesh ref={ref} geometry={sailGeo} material={decoMat} position={[0, 3.05, 0.95]} castShadow />
     </group>
   );
 }
 
-function TileView({ tile, story, lit, order }: { tile: Tile; story: boolean; lit: boolean; order: number }) {
+function TileView({ tile, story, lit, order, rise }: { tile: Tile; story: boolean; lit: boolean; order: number; rise: boolean }) {
   const ref = useRef<THREE.Group>(null!);
   const variant = variantOf(tile), res = tile.resource;
   const geo = tileGeometry(res, variant, story);
@@ -116,23 +131,23 @@ function TileView({ tile, story, lit, order }: { tile: Tile; story: boolean; lit
   const still = useStore((s) => s.still);
   const born = useRef(-1);
   const [hover, setHover] = useState(false);
-  const tour = useStore((s) => s.mode === "leaderboard" && s.section >= 8);
+  const tour = useStore((s) => s.mode === "leaderboard" && s.landed === EXPLORE);
   useFrame(() => {
     if (born.current < 0) born.current = time.value;
-    const t = still ? 1 : smooth(0, 0.7, time.value - born.current - order * 0.035);
+    const t = still || !rise ? 1 : smooth(0, 0.7, time.value - born.current - order * 0.035);
     ref.current.position.y = (1 - t) * -7 + (hover && tour ? 0.35 : 0);
   });
-  const stop = STOPS.indexOf(res as (typeof STOPS)[number]);
+  const stop = TERRAINS.indexOf(res as (typeof TERRAINS)[number]);
   const on = tour ? {
     onPointerOver: (e: ThreeEvent<PointerEvent>) => { e.stopPropagation(); setHover(true); touch(); },
     onPointerOut: () => { setHover(false); touch(); },
-    onClick: (e: ThreeEvent<MouseEvent>) => { e.stopPropagation(); if (e.delta < 5) goToSection(stop + 2); },
+    onClick: (e: ThreeEvent<MouseEvent>) => { e.stopPropagation(); if (e.delta < 5) goTo(stop + 1); },
   } : {};
   return (
     <group ref={ref} position={[x, -7, z]}>
-      <mesh geometry={slab} material={slabMat} receiveShadow />
-      <mesh geometry={geo.ground} material={terrainMat} castShadow receiveShadow {...on} />
-      <mesh geometry={geo.deco} material={decoMat} castShadow receiveShadow />
+      <mesh geometry={geo.ground} material={groundMat} castShadow receiveShadow {...on} />
+      <mesh geometry={geo.solid} material={decoMat} castShadow receiveShadow />
+      <mesh geometry={geo.leaves} material={leafMat} castShadow receiveShadow />
       {tile.number != null && <Token tile={tile} lit={lit} />}
       {res === "SHEEP" && <Flock res={res} variant={variant} story={story} />}
       {res === "WHEAT" && !story && <Windmill variant={variant} />}
@@ -141,34 +156,34 @@ function TileView({ tile, story, lit, order }: { tile: Tile; story: boolean; lit
   );
 }
 
-function PortView({ port, geometry, i }: { port: Geometry["ports"][number]; geometry: Geometry; i: number }) {
-  const [px, pz] = xz([port.x, port.y]);
-  const k = 1.13, bx = px * k, bz = pz * k;
+const pierCache = new WeakMap<Geometry, THREE.BufferGeometry>();
+function piers(g: Geometry) {
+  let geo = pierCache.get(g);
+  if (geo) return geo;
+  const b = new Bag(), r = rng(6);
+  for (const port of g.ports) for (const n of port.nodes) {
+    const [px, pz] = xz([port.x, port.y]), [nx, nz] = xz(g.nodes[n]);
+    const dx = px - nx, dz = pz - nz, len = Math.hypot(dx, dz), l = Math.max(3, len - 1), a = Math.atan2(dx, dz), ux = dx / len, uz = dz / len;
+    const at = (side: number, y: number, along: number): [number, number, number] => [nx + ux * (l / 2 + 0.6 + along) + uz * side, -0.42 + y, nz + uz * (l / 2 + 0.6 + along) - ux * side];
+    const planks = Math.round(l / 0.3);
+    for (let j = 0; j < planks; j++) b.add(box, { p: at((r() - 0.5) * 0.07, 0, (j / (planks - 1) - 0.5) * l), r: [0, a + (r() - 0.5) * 0.07, 0], s: [0.95 + r() * 0.12, 0.1, 0.26] }, "#a8865f", { shade: r() * 0.34 - 0.2, tex: TEX.wood });
+    for (const side of [-0.42, 0.42]) for (const k of [-0.45, 0, 0.45]) b.add(box, { p: at(side, -0.4 + r() * 0.1, k * l), r: [0, a, 0], s: [0.16, 1.9, 0.16] }, "#80644a", { tex: TEX.wood });
+  }
+  pierCache.set(g, (geo = b.build()));
+  return geo;
+}
+function PortView({ port, i }: { port: Geometry["ports"][number]; i: number }) {
+  const [px, pz] = xz([port.x, port.y]), k = 1.13;
   const boat = useRef<THREE.Group>(null!);
   useFrame(() => {
-    boat.current.position.y = -1.55 + Math.sin(time.value * 0.9 + i) * 0.1;
-    boat.current.rotation.z = Math.sin(time.value * 0.7 + i * 2) * 0.04;
+    boat.current.position.y = -1.5 + Math.sin(time.value * 0.9 + i) * 0.1;
+    boat.current.rotation.z = Math.sin(time.value * 0.7 + i * 2) * 0.05;
+    boat.current.rotation.x = Math.sin(time.value * 0.55 + i) * 0.03;
   });
   return (
     <group>
-      {port.nodes.map((n) => {
-        const [nx, nz] = xz(geometry.nodes[n]);
-        const dx = px - nx, dz = pz - nz, len = Math.hypot(dx, dz), l = Math.max(3, len - 1);
-        return (
-          <group key={n} position={[nx + (dx / len) * (l / 2 + 0.6), -0.42, nz + (dz / len) * (l / 2 + 0.6)]} rotation-y={Math.atan2(dx, dz)}>
-            {Array.from({ length: Math.round(l / 0.42) }, (_, j, c = Math.round(l / 0.42)) => (
-              <mesh key={j} geometry={BOX} material={timberMat} position={[0, 0, (j / (c - 1) - 0.5) * l]} scale={[0.95, 0.12, 0.33]} castShadow receiveShadow />
-            ))}
-            {[-0.4, 0.4].flatMap((sx) => [-0.45, 0, 0.45].map((sz) => <mesh key={`${sx}${sz}`} geometry={BOX} material={timberMat} position={[sx, -0.55, sz * l]} scale={[0.16, 1.7, 0.16]} castShadow />))}
-          </group>
-        );
-      })}
-      <group ref={boat} position={[bx, -1.5, bz]} rotation-y={i * 1.1 + 0.4}>
-        <mesh geometry={boatGeo} material={decoMat} castShadow />
-      </group>
-      <Billboard position={[px, 2.5, pz]}>
-        <mesh material={portMaterial(port.ratio, port.resource)}><planeGeometry args={[3.5, 1.75]} /></mesh>
-      </Billboard>
+      <group ref={boat} position={[px * k, -1.5, pz * k]} rotation-y={i * 1.1 + 0.4}><mesh geometry={boatGeo} material={decoMat} castShadow /></group>
+      <Billboard position={[px, 2.5, pz]}><mesh material={portMaterial(port.ratio, port.resource)}><planeGeometry args={[3.5, 1.75]} /></mesh></Billboard>
     </group>
   );
 }
@@ -250,9 +265,10 @@ export function BoardView({ geometry, state, id, story, roll }: { geometry: Geom
   return (
     <group key={id}>
       {geometry.tiles.map((t, i) => (
-        <TileView key={t.id} tile={t} order={i} story={story?.has(t.id) ?? false} lit={roll === t.number && roll != null && state?.robber.join() !== t.coord.join()} />
+        <TileView key={t.id} tile={t} order={i} rise={!isStory} story={story?.has(t.id) ?? false} lit={roll === t.number && roll != null && state?.robber.join() !== t.coord.join()} />
       ))}
-      {geometry.ports.map((p, i) => <PortView key={i} i={i} port={p} geometry={geometry} />)}
+      <mesh geometry={piers(geometry)} material={decoMat} castShadow receiveShadow />
+      {geometry.ports.map((p, i) => <PortView key={i} i={i} port={p} />)}
       {state && <Pieces geometry={geometry} state={state} />}
       {state && !isStory && <Robber geometry={geometry} coord={state.robber} story={false} />}
     </group>
@@ -346,4 +362,4 @@ export function TableTalk() {
     return <Pin key={t.speaker} at={[far[0], 6, far[1]]} className="bubble" style={{ borderColor: `var(--seat-${t.speaker.toLowerCase()})` }}><b>{cap(t.speaker)}</b> {t.msg.length > 110 ? `${t.msg.slice(0, 106).trimEnd()}...` : t.msg}</Pin>;
   });
 }
-export { variantOf, tileAt, live, R };
+export { variantOf };

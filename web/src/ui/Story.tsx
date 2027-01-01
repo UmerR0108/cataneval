@@ -1,7 +1,7 @@
-import { ArrowDown } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { RES_HEX } from "@/lib/data";
-import { EXPLORE, SECTION_VH, STOPS, STOP_NAMES, goToSection, openMode, useStore } from "@/lib/store";
+import { EXPLORE, STOP_NAMES, TERRAINS, goTo, openMode, useStore } from "@/lib/store";
 import { cn } from "@/lib/utils";
 
 const COPY: { title: string; body: string[] }[] = [
@@ -14,14 +14,14 @@ const COPY: { title: string; body: string[] }[] = [
 ];
 
 export function Header() {
-  const { section, mode } = useStore();
+  const stop = useStore((s) => s.stop), mode = useStore((s) => s.mode);
   const links = [["leaderboard", "Leaderboard"], ["positions", "Positions"], ["replays", "Replays"]] as const;
   return (
     <header className="pointer-events-none fixed inset-x-0 top-0 z-30 flex h-14 items-center justify-between px-2.5 sm:px-6">
-      <button onClick={() => goToSection(0)} className="pointer-events-auto h-9 rounded-md bg-white px-2 font-heading text-sm sm:px-3 sm:text-base font-bold tracking-tight shadow-sm focus-visible:outline-2">CatanEval</button>
+      <button onClick={() => goTo(0)} className="pointer-events-auto h-9 rounded-md bg-white px-2 font-heading text-sm sm:px-3 sm:text-base font-bold tracking-tight shadow-sm focus-visible:outline-2">CatanEval</button>
       <nav aria-label="Explore" className="pointer-events-auto flex items-center gap-0.5 rounded-md bg-white p-1 shadow-sm">
         {links.map(([m, label]) => (
-          <Button key={m} size="sm" className="max-sm:px-2 max-sm:text-xs" variant={section >= EXPLORE && mode === m ? "default" : "ghost"} aria-current={section >= EXPLORE && mode === m ? "page" : undefined} onClick={() => openMode(m)}>{label}</Button>
+          <Button key={m} size="sm" className="max-sm:px-2 max-sm:text-xs" variant={stop === EXPLORE && mode === m ? "default" : "ghost"} aria-current={stop === EXPLORE && mode === m ? "page" : undefined} onClick={() => openMode(m)}>{label}</Button>
         ))}
         <Button size="sm" variant="ghost" className="max-sm:hidden" nativeButton={false} render={<a href="https://github.com/UmerR0108/cataneval" target="_blank" rel="noreferrer" />}>GitHub</Button>
       </nav>
@@ -30,13 +30,13 @@ export function Header() {
 }
 
 function Stops() {
-  const section = useStore((s) => s.section);
-  if (section < 1 || section >= EXPLORE) return null;
+  const stop = useStore((s) => s.stop), warm = useStore((s) => !s.ready);
+  const on = stop >= 1 && stop < EXPLORE;
   return (
-    <nav aria-label="Terrain stops" className="pointer-events-auto fixed bottom-5 left-5 z-20 flex gap-1 rounded-md bg-white p-1 shadow-sm max-lg:hidden">
-      {STOPS.map((s, i) => (
-        <button key={s} onClick={() => goToSection(i + 2)} aria-current={section === i + 2 ? "step" : undefined}
-          className={cn("flex items-center gap-2 rounded px-2.5 py-1.5 text-[13px] font-medium text-muted-foreground hover:text-foreground focus-visible:outline-2", section === i + 2 && "bg-secondary text-foreground")}>
+    <nav aria-label="Terrain stops" inert={!on} className={cn("absolute bottom-5 left-5 z-20 flex gap-1 rounded-md bg-white p-1 shadow-sm transition-opacity duration-300 max-lg:hidden", on ? "pointer-events-auto visible opacity-100" : warm ? "opacity-[0.01]" : "invisible opacity-0")}>
+      {TERRAINS.map((s, i) => (
+        <button key={s} onClick={() => goTo(i + 1)} aria-current={stop === i + 1 ? "step" : undefined}
+          className={cn("flex items-center gap-2 rounded px-2.5 py-1.5 text-[13px] font-medium text-muted-foreground hover:text-foreground focus-visible:outline-2", stop === i + 1 && "bg-secondary text-foreground")}>
           <i className="size-2.5 rounded-[2px]" style={{ background: RES_HEX[s] }} />{STOP_NAMES[i]}
         </button>
       ))}
@@ -44,42 +44,51 @@ function Stops() {
   );
 }
 
-export function Story() {
-  const h = { height: `${SECTION_VH * 100}svh` };
+function Hero() {
+  const stop = useStore((s) => s.stop), waiting = useStore((s) => !s.ready && s.queued !== null), direct = useStore((s) => s.queued === EXPLORE && s.cut);
+  const on = stop === 0 && !direct;
   return (
     <>
+      <section inert={!on} className={cn("absolute inset-0 flex flex-col items-center px-6 pt-[17svh] text-center transition-[opacity,translate,visibility] duration-700 ease-in", on ? "visible opacity-100" : "invisible -translate-y-6 opacity-0")}>
+        <h1 className="max-w-[15ch] font-heading text-[clamp(2.6rem,7.2vw,6.25rem)] leading-[1.02] font-extrabold tracking-[-0.025em] text-[#14303f]">How well do LLMs play Catan?</h1>
+        <p className="mt-6 max-w-[46ch] text-lg leading-relaxed text-[#1f3f50] sm:text-xl">CatanEval tests language models on hard Catan decisions, then seats them at one table to trade, talk, and compete.</p>
+        <div className="pointer-events-auto mt-8 flex flex-wrap justify-center gap-3">
+          <Button size="lg" className="h-11 px-5 text-base" onClick={() => goTo(1)}>Fly down <ArrowDown /></Button>
+          <Button size="lg" variant="outline" className="h-11 border-transparent px-5 text-base" onClick={() => openMode("leaderboard")}>Skip to the board</Button>
+        </div>
+      </section>
+      <p role="status" className={cn("absolute inset-x-0 bottom-8 text-center text-[15px] font-medium text-[#14303f] transition-opacity", waiting ? "opacity-100" : "opacity-0")}>{waiting ? "Setting up the board" : ""}</p>
+    </>
+  );
+}
+
+export function Story() {
+  const landed = useStore((s) => s.landed);
+  // Painted once, practically invisible, while loading: the first paint of a card would otherwise interrupt a flight.
+  const warm = useStore((s) => !s.ready);
+  return (
+    <>
+      <Hero />
       <Stops />
-      <section id="section-0" style={h} className="pointer-events-auto">
-        <div className="sticky top-0 flex h-svh flex-col items-center px-6 pt-[17svh] text-center" style={{ opacity: "var(--hero, 1)" }}>
-          <h1 className="max-w-[15ch] font-heading text-[clamp(2.6rem,7.2vw,6.25rem)] leading-[1.02] font-extrabold tracking-[-0.025em] text-[#14303f]">How well do LLMs play Catan?</h1>
-          <p className="mt-6 max-w-[46ch] text-lg leading-relaxed text-[#1f3f50] sm:text-xl">CatanEval tests language models on hard Catan decisions, then seats them at one table to trade, talk, and compete.</p>
-          <div className="mt-8 flex flex-wrap justify-center gap-3">
-            <Button size="lg" className="h-11 px-5 text-base" onClick={() => goToSection(1, false)}>Fly down <ArrowDown /></Button>
-            <Button size="lg" variant="outline" className="h-11 border-transparent px-5 text-base" onClick={() => openMode("leaderboard")}>Skip to the board</Button>
-          </div>
-        </div>
-      </section>
-      <section id="section-1" style={h} className="pointer-events-auto">
-        <div className="sticky top-0 flex h-svh items-end p-4 sm:p-6 lg:items-center lg:justify-end lg:pr-12">
-          <div className="w-full rounded-lg bg-white p-6 shadow-lg lg:w-[370px]">
-            <h2 className="font-heading text-[1.7rem] leading-tight font-bold">The whole test is on this island</h2>
-            <p className="mt-3 text-base leading-relaxed text-muted-foreground">Each terrain shows how one part of CatanEval works. Keep scrolling to visit all six. After that, the board is yours to spin and explore.</p>
-          </div>
-        </div>
-      </section>
-      {COPY.map((c, i) => (
-        <section key={c.title} id={`section-${i + 2}`} style={h} className="pointer-events-auto" aria-labelledby={`t-${i}`}>
-          <div className="sticky top-0 flex h-svh items-end p-4 sm:p-6 lg:items-center lg:justify-end lg:pr-12">
-            <article className="w-full overflow-hidden rounded-lg bg-white shadow-lg lg:w-[370px]">
-              <div className="h-2" style={{ background: RES_HEX[STOPS[i]] }} />
-              <div className="p-5 sm:p-6">
-                <h2 id={`t-${i}`} className="font-heading text-2xl leading-tight font-bold sm:text-[1.7rem]">{c.title}</h2>
-                {c.body.map((p) => <p key={p} className="mt-3 text-[15px] leading-relaxed text-muted-foreground sm:text-base">{p}</p>)}
+      {warm && <div aria-hidden className="absolute bottom-24 left-6 space-y-2 opacity-[0.01]"><div className="bubble bubble-lg" style={{ borderColor: "#2f659f" }}>Offer</div><div className="tag tag-stack"><b>1</b>Tag</div><div className="tag tag-yes">Tag <b>x</b></div><div className="tag tag-seat"><i style={{ background: "#b23a30" }} />Tag</div></div>}
+      {COPY.map((c, i) => {
+        const on = landed === i + 1;
+        return (
+          <article key={c.title} inert={!on} aria-labelledby={`t-${i}`}
+            className={cn("absolute inset-x-4 bottom-4 max-h-[46svh] overflow-y-auto rounded-lg bg-white shadow-lg transition-[opacity,visibility] sm:inset-x-6 sm:bottom-6 lg:inset-x-auto lg:top-1/2 lg:right-12 lg:bottom-auto lg:max-h-[80svh] lg:w-[370px] lg:-translate-y-1/2",
+              on ? "pointer-events-auto visible opacity-100 duration-500" : warm ? "visible opacity-[0.01]" : "invisible opacity-0 duration-200")}>
+            <div className="h-2" style={{ background: RES_HEX[TERRAINS[i]] }} />
+            <div className="p-5 sm:p-6">
+              <h2 id={`t-${i}`} className="font-heading text-2xl leading-tight font-bold sm:text-[1.7rem]">{c.title}</h2>
+              {c.body.map((p) => <p key={p} className="mt-3 text-[15px] leading-relaxed text-muted-foreground sm:text-base">{p}</p>)}
+              <div className="mt-5 flex items-center justify-between">
+                <Button variant="ghost" size="sm" className="-ml-2.5" onClick={() => goTo(i)}><ArrowLeft /> Back</Button>
+                <Button size="sm" onClick={() => (i === 5 ? openMode("leaderboard") : goTo(i + 2))}>{i === 5 ? "Explore the board" : STOP_NAMES[i + 1]} <ArrowRight /></Button>
               </div>
-            </article>
-          </div>
-        </section>
-      ))}
+            </div>
+          </article>
+        );
+      })}
     </>
   );
 }

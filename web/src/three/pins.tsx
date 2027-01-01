@@ -8,7 +8,7 @@ const pins = new Map<string, Entry>(), subs = new Set<() => void>();
 let snap: [string, Entry][] = [];
 const changed = () => { snap = [...pins]; subs.forEach((f) => f()); };
 
-export function Pin({ at, className = "tag", style, children }: { at: [number, number, number]; className?: string; style?: CSSProperties; children: ReactNode }) {
+export function Pin({ at, className = "tag", style, show, children }: { at: [number, number, number]; className?: string; style?: CSSProperties; show?: () => boolean; children: ReactNode }) {
   const id = useId(), ref = useRef<THREE.Group>(null!);
   useLayoutEffect(() => {
     pins.set(id, { node: children, className, style, el: pins.get(id)?.el ?? null });
@@ -18,6 +18,7 @@ export function Pin({ at, className = "tag", style, children }: { at: [number, n
   useFrame(({ camera, size }) => {
     const el = pins.get(id)?.el;
     if (!el) return;
+    if (show && !show()) { if (el.style.visibility !== "hidden") el.style.visibility = "hidden"; return; }
     ref.current.getWorldPosition(v);
     v.project(camera);
     const ahead = v.z < 1;

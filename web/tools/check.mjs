@@ -5,10 +5,12 @@ const b = await chromium.launch({ channel: "chrome", headless: true, args: ["--u
 let bad = 0;
 const ok = (n, v, x = "") => { if (!v) bad++; console.log(v ? "ok  " : "FAIL", n, x); };
 const errors = [];
+const ready = (p) => p.waitForFunction(() => window.__quality, null, { timeout: 60000 });
+const card = (p, name) => p.getByRole("heading", { name });
 const open = async (hash, opt = {}) => {
   const p = await (await b.newContext({ viewport: { width: 1440, height: 900 }, ...opt })).newPage();
   p.on("pageerror", (e) => errors.push(e.message)); p.on("console", (m) => m.type() === "error" && errors.push(m.text()));
-  await p.goto(base + hash); await p.waitForSelector("canvas"); await p.waitForTimeout(3500);
+  await p.goto(base + hash); await ready(p); await p.waitForTimeout(hash ? 1500 : 800);
   return p;
 };
 const tasks = [
@@ -19,12 +21,12 @@ const tasks = [
     ok("guess is marked", await p.getByText("Your pick", { exact: true }).isVisible());
     await p.getByRole("button", { name: "Check my move" }).click(); await p.waitForTimeout(1200);
     ok("answers appear", await p.getByText("What the models played").isVisible());
-    ok("board labels appear", (await p.locator(".tag").count()) >= 1, `(${await p.locator(".tag").allTextContents()})`);
+    ok("board labels appear", (await p.locator(".tag:visible").count()) >= 1, `(${await p.locator(".tag:visible").allTextContents()})`);
     await p.getByRole("button", { name: "Next position" }).click(); await p.waitForTimeout(900);
     ok("next position hides answers", (await p.getByText("What the models played").count()) === 0);
     ok("link updates", /pos=pos_(?!0282)/.test(p.url()), p.url().split("#")[1]);
     // Click discs directly on the 3D board.
-    await p.goto("about:blank"); await p.goto(base + "#view=positions&pos=pos_0219"); await p.waitForSelector("canvas"); await p.waitForTimeout(4500);
+    await p.goto("about:blank"); await p.goto(base + "#view=positions&pos=pos_0219"); await ready(p); await p.waitForTimeout(2500);
     let hit = false;
     for (let y = 250; y < 700 && !hit; y += 14) for (let x = 200; x < 800 && !hit; x += 18) {
       await p.mouse.move(x, y);
@@ -35,7 +37,7 @@ const tasks = [
   },
   async () => { // replay
     const p = await open("#view=replays&game=0&step=20");
-    ok("speech bubble on the board", (await p.locator(".bubble").count()) > 0);
+    ok("speech bubble on the board", (await p.locator(".bubble:visible").count()) > 0);
     await p.keyboard.press("ArrowRight"); await p.waitForTimeout(200);
     ok("arrow key steps", await p.getByText("21 of 293").isVisible());
     await p.getByRole("button", { name: "Play", exact: true }).click(); await p.waitForTimeout(9000);
@@ -55,13 +57,47 @@ const tasks = [
     const before = await p.screenshot({ clip: { x: 200, y: 200, width: 500, height: 400 } });
     await p.mouse.move(450, 450); await p.mouse.down(); await p.mouse.move(700, 430, { steps: 8 }); await p.mouse.up(); await p.waitForTimeout(500);
     ok("drag spins the board", !before.equals(await p.screenshot({ clip: { x: 200, y: 200, width: 500, height: 400 } })));
-    ok("drag did not trigger a terrain", await p.evaluate(() => scrollY + innerHeight >= document.documentElement.scrollHeight - 4));
+    ok("drag did not trigger a terrain", await p.getByText("Gemini and Opus 5 tie for first").isVisible());
+    await p.mouse.move(400, 300); const z0 = await p.screenshot({ clip: { x: 200, y: 200, width: 500, height: 400 } }); await p.mouse.wheel(0, -300); await p.waitForTimeout(700);
+    ok("wheel over the board zooms", !z0.equals(await p.screenshot({ clip: { x: 200, y: 200, width: 500, height: 400 } })) && await p.getByText("Gemini and Opus 5 tie for first").isVisible());
     await p.mouse.move(480, 460); await p.waitForTimeout(400);
-    ok("terrain hint on hover", (await p.locator(".tag", { hasText: "see what it explains" }).count()) === 1);
-    await p.mouse.click(480, 460); await p.waitForTimeout(500);
-    ok("terrain click opens its stop", await p.evaluate(() => scrollY + innerHeight < document.documentElement.scrollHeight - 100));
-    const fps = await p.evaluate(() => new Promise((r) => { let n = 0; const t = performance.now(), f = () => { n++; dispatchEvent(new Event("wheel")); performance.now() - t < 3000 ? requestAnimationFrame(f) : r(Math.round(n / 3)); }; f(); }));
-    ok("frame rate while moving", fps >= 40, `(${fps} fps on integrated graphics)`);
+    ok("terrain hint on hover", (await p.locator(".tag:visible", { hasText: "see what it explains" }).count()) === 1);
+    await p.mouse.click(480, 460); await p.waitForTimeout(3600);
+    ok("terrain click opens its stop", await p.locator("article:visible").count() === 1);
+  },
+  async () => { // one scroll plays the whole opening, however it is done
+    const p = await open("");
+    await p.mouse.move(600, 500);
+    await p.mouse.wheel(0, 40); await p.waitForTimeout(1500);
+    for (let i = 0; i < 25; i++) { await p.mouse.wheel(0, 120); await p.waitForTimeout(40); }
+    ok("words clear the view during the flight", !(await p.locator("h1").isVisible()) && !(await card(p, "300 decisions to get right").isVisible()));
+    await p.waitForTimeout(6000);
+    ok("one small scroll lands on the forest, extra scrolling changes nothing", await card(p, "300 decisions to get right").isVisible());
+    // A trackpad flick: a burst that keeps coasting well past arrival.
+    for (let i = 0; i < 70; i++) { await p.mouse.wheel(0, Math.max(1, 90 * 0.94 ** i)); await p.waitForTimeout(45); }
+    await p.waitForTimeout(900);
+    ok("a coasting flick moves one stop", await card(p, "Every move, played out 128 times").isVisible());
+    await p.keyboard.press("ArrowDown"); await p.waitForTimeout(3600);
+    ok("arrow key moves one stop", await card(p, "The score is gain over random").isVisible());
+    await p.mouse.wheel(0, -100); await p.waitForTimeout(3600);
+    ok("scrolling up goes back", await card(p, "Every move, played out 128 times").isVisible());
+    await p.getByRole("button", { name: "Wheat fields", exact: true }).last().click(); await p.waitForTimeout(3600);
+    ok("the card's button moves on", await card(p, "The score is gain over random").isVisible());
+    await p.getByRole("button", { name: "CatanEval" }).click(); await p.waitForTimeout(5000);
+    ok("the name returns to the sky", await p.locator("h1").isVisible());
+  },
+  async () => { // phone: swipe; and a scroll made before loading has finished is kept
+    const p = await (await b.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true })).newPage();
+    p.on("pageerror", (e) => errors.push(e.message));
+    await p.goto(base); await p.locator("h1").waitFor(); await p.waitForSelector("canvas");
+    const swipe = (d) => p.evaluate((d) => { const t = (y) => new Touch({ identifier: 1, target: document.body, clientX: 180, clientY: y }); dispatchEvent(new TouchEvent("touchstart", { touches: [t(500)], changedTouches: [t(500)] })); dispatchEvent(new TouchEvent("touchend", { touches: [], changedTouches: [t(500 - d)] })); }, d);
+    await swipe(140); await p.waitForTimeout(150);
+    ok("an early swipe says it is getting ready", await p.getByText("Setting up the board").isVisible());
+    await ready(p); await p.waitForTimeout(9000);
+    ok("then plays by itself", await card(p, "300 decisions to get right").isVisible());
+    await swipe(140); await p.waitForTimeout(3600);
+    ok("swipe moves one stop", await card(p, "Every move, played out 128 times").isVisible());
+    ok("nothing spills sideways", await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   },
   async () => { // reduced motion, reading order
     const p = await open("", { reducedMotion: "reduce" });

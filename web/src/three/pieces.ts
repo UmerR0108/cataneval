@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { Bag, house } from "./terrain";
+import { Bag, TEX, house } from "./terrain";
 
 export type Seat = "RED" | "BLUE" | "ORANGE" | "WHITE";
 export const SEAT_HEX: Record<Seat, string> = { RED: "#b23a30", BLUE: "#2f659f", ORANGE: "#d07a24", WHITE: "#ece8dd" };
@@ -13,17 +13,17 @@ const memo = <T,>(f: (s: Seat) => T) => {
 
 export const settlementGeo = memo((s) => {
   const b = new Bag();
-  b.add(new THREE.CylinderGeometry(1.25, 1.35, 0.25, 20), { p: [0, 0.05, 0] }, "#b9a47c");
+  b.add(new THREE.CylinderGeometry(1.25, 1.35, 0.25, 20), { p: [0, 0.05, 0] }, "#b9a47c", { tex: TEX.dirt });
   house(b, 0, 0.1, 0, 1.45, 1.15, 1.75, { wall: SEAT_HEX[s], roof: DARK[s], chimney: true });
   return b.build();
 });
 
 export const cityGeo = memo((s) => {
   const b = new Bag();
-  b.add(new THREE.CylinderGeometry(1.75, 1.9, 0.3, 22), { p: [0, 0.05, 0] }, "#aaa08c");
+  b.add(new THREE.CylinderGeometry(1.75, 1.9, 0.3, 22), { p: [0, 0.05, 0] }, "#aaa08c", { tex: TEX.rock });
   house(b, 0.5, 0.15, 0.15, 1.6, 1.35, 2, { wall: SEAT_HEX[s], roof: DARK[s], chimney: true, windows: 3 });
   // Keep with battlements and a pennant.
-  b.add(box, { p: [-0.72, 1.45, -0.1], s: [1.15, 2.7, 1.15] }, SEAT_HEX[s], { shade: -0.05 });
+  b.add(box, { p: [-0.72, 1.45, -0.1], s: [1.15, 2.7, 1.15] }, SEAT_HEX[s], { shade: 0.1, tex: TEX.brick });
   b.add(box, { p: [-0.72, 2.85, -0.1], s: [1.38, 0.24, 1.38] }, DARK[s]);
   for (const x of [-1, 0, 1]) for (const z of [-1, 0, 1]) if (x || z) b.add(box, { p: [-0.72 + x * 0.54, 3.1, -0.1 + z * 0.54], s: [0.28, 0.32, 0.28] }, SEAT_HEX[s]);
   for (const y of [1.1, 1.95]) b.add(box, { p: [-0.72, y, 0.48], s: [0.2, 0.44, 0.05] }, "#33424c");
@@ -36,9 +36,9 @@ export const cityGeo = memo((s) => {
 export const roadGeo = memo((s) => {
   const b = new Bag();
   const L = 6.3;
-  for (const x of [-0.36, 0.36]) b.add(box, { p: [x, 0.2, 0], s: [0.16, 0.36, L] }, DARK[s]);
+  for (const x of [-0.36, 0.36]) b.add(box, { p: [x, 0.2, 0], s: [0.16, 0.36, L] }, DARK[s], { tex: TEX.wood });
   const n = 14;
-  for (let i = 0; i < n; i++) b.add(box, { p: [0, 0.42, (i / (n - 1) - 0.5) * (L - 0.4)], r: [0, (i % 3) * 0.02 - 0.02, 0], s: [1.02, 0.13, L / n - 0.05] }, SEAT_HEX[s], { shade: (i % 3) * 0.06 - 0.06 });
+  for (let i = 0; i < n; i++) b.add(box, { p: [0, 0.42, (i / (n - 1) - 0.5) * (L - 0.4)], r: [0, (i % 3) * 0.02 - 0.02, 0], s: [1.02, 0.13, L / n - 0.05] }, SEAT_HEX[s], { shade: (i % 3) * 0.06, tex: TEX.wood });
   return b.build();
 });
 
@@ -58,8 +58,8 @@ export const robberGeo = (() => {
 export const boatGeo = (() => {
   const b = new Bag();
   const hull = new THREE.SphereGeometry(1, 20, 10, 0, Math.PI * 2, Math.PI / 2, Math.PI / 2);
-  b.add(hull, { p: [0, 0.55, 0], s: [0.62, 0.75, 1.7] }, (_, y, __, o) => o.set(y > -0.3 ? "#8b5f3c" : "#6d472c"));
-  b.add(new THREE.CylinderGeometry(1, 1, 0.08, 20), { p: [0, 0.55, 0], s: [0.6, 1, 1.66] }, "#b48a5c");
+  b.add(hull, { p: [0, 0.55, 0], s: [0.62, 0.75, 1.7] }, (_, y, __, o) => o.set(y > -0.3 ? "#a67750" : "#7d5638"), { tex: TEX.wood });
+  b.add(new THREE.CylinderGeometry(1, 1, 0.08, 20), { p: [0, 0.55, 0], s: [0.6, 1, 1.66] }, "#c49b6c", { tex: TEX.wood });
   b.add(new THREE.CylinderGeometry(0.05, 0.07, 3.2, 8), { p: [0, 2, 0.1] }, "#6d472c");
   const sail = new THREE.PlaneGeometry(1.9, 1.9, 8, 8), P = sail.attributes.position;
   for (let i = 0; i < P.count; i++) P.setZ(i, 0.35 * (1 - (P.getX(i) / 0.95) ** 2) * (1 - (P.getY(i) / 1.3) ** 2));

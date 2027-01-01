@@ -145,13 +145,14 @@ All v2.1 flags default to **off** so v2.0 commands and manifest hashes remain by
 - **Native Ollama context sizing (`--ollama-num-ctx`, e.g. `16384`):** Routes Ollama seats through native `/api/chat` with `options.num_ctx`, `options.num_predict`, and `think: false` for `--effort none`, fixing Ollama's default 4096 context ceiling.
 
 ### Website (`web/`, built into `docs/`)
-A scroll-driven 3D tour of the methodology that ends on an interactive board for the leaderboard, 36 sample positions, and 4 game replays. Built with React, Three.js, and shadcn/ui; all terrain and pieces are generated in code. Data comes from `scripts/export_web_data.py`.
+A 3D tour of the methodology, one scroll per stop, that ends on an interactive board for the leaderboard, 36 sample positions, and 4 game replays. Built with React, Three.js, and shadcn/ui. Terrain shapes, plants, pieces, water, and clouds are generated in code; ground, rock, wood, and brick surfaces and the sky light are CC0 scans from [Poly Haven](https://polyhaven.com), packed by `web/tools/assets.py`. Data comes from `scripts/export_web_data.py`.
 
 ```bash
 cd web && npm install
 npm run dev      # local development
 npm run build    # writes docs/index.html and docs/assets/
 node tools/check.mjs   # browser checks; needs Chrome and a running server (URL=... to override)
+node tools/pace.mjs stops   # frame pacing at laptop resolution (intro, stops or board)
 ```
 
 ### Interactive HTML Replay Viewer (`cataneval/viewer.py`)

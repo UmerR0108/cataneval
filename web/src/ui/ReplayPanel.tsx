@@ -42,7 +42,7 @@ export function ReplayBar({ data }: { data: Data }) {
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       const s = useStore.getState(), t = e.target as HTMLElement;
-      if (s.section < EXPLORE || s.mode !== "replays" || t.closest("input,select,textarea,[role=slider],[role=tab],[role=combobox],[role=option]")) return;
+      if (s.stop < EXPLORE || s.mode !== "replays" || t.closest("input,select,textarea,[role=slider],[role=tab],[role=combobox],[role=option]")) return;
       if (e.key === " " && !t.closest("button,a,summary")) s.set({ playing: !s.playing });
       else if (e.key === "ArrowRight") s.go(s.stepIdx + 1, 1);
       else if (e.key === "ArrowLeft") s.go(s.stepIdx - 1, -1);
