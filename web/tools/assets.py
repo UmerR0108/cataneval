@@ -73,6 +73,36 @@ def water():
     Image.fromarray(to8(foam)).save(OUT / "foam.webp", quality=80)
 
 
+def wool():
+    """Fleece, as surface layer 11: packed locks that each curl into a small spiral."""
+    from scipy.spatial import cKDTree
+    n, k = 1024, 11
+    rng = np.random.default_rng(8)
+    gy, gx = np.mgrid[0:k, 0:k]
+    pts = (np.stack([gy.ravel(), gx.ravel()], 1) + 0.5 + rng.uniform(-0.42, 0.42, (k * k, 2))) % k * n / k
+    yy, xx = np.mgrid[0:n, 0:n].astype(np.float32)
+    wob = lambda s: ndi.gaussian_filter(rng.normal(size=(n, n)), s, mode="wrap")
+    wx, wy = wob(9), wob(9)
+    q = np.stack([(yy + wy / wy.std() * 5) % n, (xx + wx / wx.std() * 5) % n], 2).reshape(-1, 2)
+    d, i = cKDTree(pts, boxsize=n).query(q, k=2)
+    near = pts[i[:, 0]]
+    v = (q - near + n / 2) % n - n / 2
+    r = d[:, 0] / (n / k); th = np.arctan2(v[:, 0], v[:, 1])
+    turn, phase = rng.choice([-1, 1], k * k)[i[:, 0]], rng.uniform(0, 6.28, k * k)[i[:, 0]]
+    dome = np.sqrt(np.clip(1 - (r / 0.85) ** 2, 0, 1))
+    curl = 0.5 + 0.5 * np.sin(turn * th + r * 17 + phase)
+    strand = 0.5 + 0.5 * np.sin(turn * th * 3 + r * 62 + phase)
+    gap = np.clip((d[:, 1] - d[:, 0]) / (n / k) / 0.16, 0, 1)
+    h = ((0.5 * dome + 0.34 * curl * (0.4 + 0.6 * dome) + 0.07 * strand) * (0.45 + 0.55 * gap)).reshape(n, n)
+    h = ndi.gaussian_filter(h, 1.3, mode="wrap")
+    dx, dy = (np.roll(h, -1, 1) - np.roll(h, 1, 1)) * 26, (np.roll(h, -1, 0) - np.roll(h, 1, 0)) * 26
+    l = np.sqrt(dx ** 2 + dy ** 2 + 1)
+    lum = 0.42 + 0.9 * h; lum = lum / lum.mean() * 0.25
+    col = np.clip(lum[..., None] * np.array([1.0, 0.985, 0.95]), 0, 1) ** (1 / 2.2)
+    Image.fromarray((col * 255).astype(np.uint8)).save(OUT / "s11.webp", quality=84, method=5)
+    Image.fromarray((np.dstack([-dx / l * 0.5 + 0.5, dy / l * 0.5 + 0.5, np.full_like(h, 0.94)]).clip(0, 1) * 255).astype(np.uint8)).save(OUT / "n11.webp", quality=90, method=5)
+
+
 def foliage():
     """Four cutouts in a 2x2 atlas: spruce branch, leaf cluster, grass tuft, wheat clump. Grown from the bottom edge."""
     n = 2048
@@ -274,5 +304,5 @@ elif job.startswith("cloud") and job[5:].isdigit(): cloud(int(job[5:]))
 elif job == "all":
     for i in range(len(SURFACES)): surface(i)
     for i in range(5): cloud(i)
-    cloudatlas(); water(); foliage(); sky()
+    cloudatlas(); wool(); water(); foliage(); sky()
 else: globals()[job]()

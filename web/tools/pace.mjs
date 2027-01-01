@@ -24,6 +24,6 @@ const run = async (name, ms, act = async () => {}) => {
 const notch = () => p.mouse.wheel(0, 100);
 await p.mouse.move(500, 400);
 if (part === "intro") { await run("intro", 8600, notch); await run("logs", 3500); }
-if (part === "stops") { await notch(); await p.waitForTimeout(8600); for (let i = 2; i <= 6; i++) await run(`to stop ${i}`, 3600, notch); await run("to board", 3600, notch); }
+if (part === "stops") { await notch(); await p.waitForTimeout(11000); for (let i = 2; i <= 6; i++) await run(`to stop ${i}`, 6000, notch); await run("to board", 3600, notch); }
 if (part === "board") { await p.getByRole("button", { name: "Skip to the board" }).click(); await run("skip down", 6200); await run("spin", 2500, async () => { await p.mouse.move(400, 450); await p.mouse.down(); await p.mouse.move(700, 430, { steps: 40 }); await p.mouse.up(); }); await p.getByRole("button", { name: "Positions" }).click(); await run("positions", 2500); await p.getByRole("button", { name: "Replays" }).click(); await run("replays", 2500); }
 await b.close();

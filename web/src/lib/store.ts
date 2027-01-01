@@ -12,6 +12,8 @@ export const live = {
   lastInput: 0,
   /** True while a flight is playing; new scrolls wait for it. */
   busy: false,
+  /** Scrolling waits until this moment, so a tile's text is never skipped by accident. */
+  openAt: 0,
   /** How far each exhibit has played, 0 to 1, and how long it has been running. */
   shown: [0, 0, 0, 0, 0, 0], clock: [0, 0, 0, 0, 0, 0],
   has3D: true,
@@ -71,10 +73,15 @@ export function openMode(mode: Mode, cut = false) {
   useStore.getState().set({ mode, playing: false });
   goTo(EXPLORE, cut);
 }
+/** At a tile, until a moment has passed and its exhibit has finished arriving. Buttons still work. */
+export function waiting() {
+  const { stop, still } = useStore.getState();
+  return stop >= 1 && stop < EXPLORE && !still && live.has3D && (performance.now() < live.openAt || live.shown[stop - 1] < 1);
+}
 /** One scroll, swipe or key press: one step of the tour. */
 export function nudge(dir: 1 | -1) {
   const { stop, ready, queued } = useStore.getState();
-  if (live.busy || (!ready && queued !== null)) return;
+  if (live.busy || waiting() || (!ready && queued !== null)) return;
   const to = stop + dir;
   if (to >= 0 && to <= EXPLORE) goTo(to);
 }

@@ -47,7 +47,7 @@ export async function loadClouds(gl: THREE.WebGLRenderer) {
 }
 export async function loadSurfaces(gl: THREE.WebGLRenderer, scene: THREE.Scene, size: number) {
   const sky = new HDRLoader().loadAsync(url("sky.hdr"));
-  const [c, n, water, foam] = await Promise.all([stack(gl, "s", 11, size, true), stack(gl, "n", 11, size, false), flat("water.webp", false), flat("foam.webp", false), flat("foliage.webp", true, foliageMap)]);
+  const [c, n, water, foam] = await Promise.all([stack(gl, "s", 12, size, true), stack(gl, "n", 12, size, false), flat("water.webp", false), flat("foam.webp", false), flat("foliage.webp", true, foliageMap)]);
   maps.color.value = c; maps.normal.value = n; maps.water.value = water; maps.foam.value = foam;
   foliageMap.wrapS = foliageMap.wrapT = THREE.ClampToEdgeWrapping;
   for (const t of [water, foam, foliageMap]) { gl.initTexture(t); await nextFrame(); }

@@ -1,7 +1,7 @@
 import { Component, Suspense, lazy, useEffect, useState, type ReactNode } from "react";
 import { loadData } from "@/lib/data";
 import { PinLayer } from "@/three/pins";
-import { EXPLORE, live, nudge, openMode, startHash, touch, useStore } from "@/lib/store";
+import { EXPLORE, live, nudge, openMode, startHash, touch, useStore, waiting } from "@/lib/store";
 import { Explorer } from "@/ui/Explorer";
 import { Header, Story } from "@/ui/Story";
 
@@ -41,7 +41,7 @@ function useSteps(ready: boolean) {
       // Trackpads keep coasting after a flick, always slowing down. So after a step, a scroll counts as new
       // when it follows a pause, picks up speed again, or is a real wheel notch.
       const size = Math.abs(dy);
-      if (live.busy || now - moved < 450) { pull = Infinity; low = size; return; }
+      if (live.busy || waiting() || now - moved < 450) { pull = Infinity; low = size; return; }
       if (fresh) pull = 0;
       else if (pull === Infinity) { if (size < 60 && size < low * 1.6 + 5) { low = Math.min(low, size); return; } pull = 0; }
       pull += dy;

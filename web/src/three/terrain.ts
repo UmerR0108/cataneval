@@ -88,7 +88,7 @@ export function heightAt(res: Terrain, variant: number, story: boolean, x: numbe
 }
 
 /** Texture layers, in the order tools/assets.py packs them. */
-export const TEX = { grass: 0, forest: 1, farm: 2, clay: 3, rock: 4, sand: 5, dirt: 6, wood: 7, bark: 8, roof: 9, brick: 10, none: -1 } as const;
+export const TEX = { grass: 0, forest: 1, farm: 2, clay: 3, rock: 4, sand: 5, dirt: 6, wood: 7, bark: 8, roof: 9, brick: 10, wool: 11, none: -1 } as const;
 const GROUND: Record<Terrain, number> = { WOOD: TEX.forest, SHEEP: TEX.grass, WHEAT: TEX.farm, BRICK: TEX.clay, ORE: TEX.grass, DESERT: TEX.sand };
 
 const PAL: Record<Terrain, [string, string, string]> = {
@@ -358,30 +358,6 @@ export const logGeo = (() => {
   }
   return b.build().rotateX(Math.PI / 2);
 })();
-
-export function sheepGeo(scarf?: string) {
-  const b = new Bag(), r = rng(3);
-  const wool = (_: number, y: number, __: number, o: THREE.Color) => o.set("#efe9da").multiplyScalar(0.72 + 0.26 * clamp(y + 0.6));
-  // The flock in the story wear their seat colour dyed across the back.
-  const dyed = (_: number, y: number, __: number, o: THREE.Color) => o.set(scarf!).multiplyScalar(0.72 + 0.3 * clamp(y + 0.6));
-  b.add(core, { p: [0, 0.78, 0], s: [0.42, 0.4, 0.6] }, wool);
-  for (let i = 0; i < 34; i++) {
-    const a = r() * 6.28, t = r() * 2 - 1, k = Math.sqrt(1 - t * t);
-    b.add(i % 3 ? core : blobs[i % 3], { p: [Math.cos(a) * k * 0.37, 0.8 + Math.sin(a) * k * 0.33, t * 0.54], r: [r() * 6, r() * 6, 0], s: 0.13 + r() * 0.07 }, scarf && Math.sin(a) > 0.15 && Math.abs(t) < 0.62 ? dyed : wool);
-  }
-  const face = "#3d3733", sph = new THREE.SphereGeometry(1, 12, 9);
-  b.add(sph, { p: [0, 1.05, 0.74], r: [0.45, 0, 0], s: [0.155, 0.17, 0.25] }, face);
-  b.add(blobs[1], { p: [0, 1.22, 0.62], s: [0.19, 0.13, 0.17] }, wool);
-  for (const s of [-1, 1]) {
-    b.add(sph, { p: [s * 0.22, 1.09, 0.64], r: [0, 0, s * -0.5], s: [0.13, 0.045, 0.07] }, face);
-    b.add(sph, { p: [s * 0.105, 1.11, 0.88], s: 0.028 }, "#f7f4ec");
-    for (const f of [-1, 1]) b.add(cyl(0.055, 0.045, 0.5, 7), { p: [s * 0.2, 0.25, f * 0.32] }, face);
-  }
-  if (scarf) {
-    b.add(new THREE.TorusGeometry(0.27, 0.075, 8, 18), { p: [0, 0.95, 0.5], r: [0.5, 0, 0] }, scarf);
-  }
-  return b.build();
-}
 
 /** One wheat stalk, a unit tall, with a plaited ear. */
 export const stalkGeo = (() => {

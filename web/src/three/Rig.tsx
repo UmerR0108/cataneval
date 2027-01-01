@@ -25,7 +25,9 @@ function along(keys: Key[], f: number, pick: "p" | "t", out: THREE.Vector3) {
 }
 
 interface Flight { keys: Key[]; dur: number; t: number; to: number; from: number; ox: number; oy: number; blur: number; part0: number }
-const EXHIBIT_SECONDS = [4.2, 5.2, 3.6, 4.6, 4, 3];
+const EXHIBIT_SECONDS = [3.2, 3.4, 3, 3.3, 3, 3];
+/** Minimum time at a tile before the next scroll counts. */
+const PAUSE = 2500;
 /** When two flights in a row are asked for, the next may begin once this much has played. */
 const HANDOVER = 0.84;
 const SKY: Pose = { p: v(0, 172, 205), t: v(0, 168, 60) };
@@ -88,13 +90,12 @@ export function Rig({ stops }: { stops: [number, number][] }) {
     c.free = false; zoomTo.current = 0;
     if (ctl.current) ctl.current.enabled = false;
     live.busy = true;
-    if (to >= 1 && to < EXPLORE && to !== from) live.shown[to - 1] = live.clock[to - 1] = 0;
   };
 
   const land = (to: number) => {
     const c = s.current;
     c.at = to; c.since = 0; c.flight = null; live.busy = false; settleQuality();
-    for (let i = 0; i < 6; i++) if (to !== i + 1 && to !== EXPLORE) live.shown[i] = live.clock[i] = 0;
+    if (to === 0) { live.shown.fill(0); live.clock.fill(0); }
     if (to === EXPLORE && ctl.current) { c.free = true; camera.position.copy(c.p); camera.lookAt(c.t); ctl.current.target.copy(c.t); ctl.current.enabled = true; }
     if (useStore.getState().landed !== to) useStore.setState({ landed: to });
   };
@@ -129,8 +130,9 @@ export function Rig({ stops }: { stops: [number, number][] }) {
       c.blur = fl.blur + (blurAt(fl.to) - fl.blur) * late;
       c.part = fl.to === 0 ? Math.min(fl.part0, 1 - smooth(0.35, 0.95, f)) : Math.max(fl.part0, smooth(fl.to === EXPLORE ? 0.1 : 0.07, fl.to === EXPLORE ? 0.88 : 0.66, f));
       look.mist = 0.22 * Math.exp(-(((c.p.y - 131) / 12) ** 2)) * (1 - smooth(0.55, 1, c.part)) * (fl.to === 0 || fl.from === 0 ? 1 : 0);
-      if (f >= HANDOVER) { live.busy = false; if (useStore.getState().landed !== fl.to) useStore.setState({ landed: fl.to }); }
-      if (fl.to >= 1 && fl.to < EXPLORE && f > 0.72) play(fl.to - 1, dt);
+      if (f >= HANDOVER) { live.busy = false; if (useStore.getState().landed !== fl.to) { live.openAt = performance.now() + PAUSE; useStore.setState({ landed: fl.to }); } }
+      // Back at a tile already seen: its exhibit packs up on the way in, then plays again.
+      if (fl.to >= 1 && fl.to < EXPLORE) { const i = fl.to - 1; if (f > 0.72) play(i, dt); else { live.clock[i] = 0; live.shown[i] = Math.max(0, live.shown[i] - dt / 0.8); } }
       cam.position.copy(c.p); cam.lookAt(c.t);
       if (f >= 1) land(fl.to);
       touch();
@@ -157,6 +159,9 @@ export function Rig({ stops }: { stops: [number, number][] }) {
       if (c.at >= 1 && c.at < EXPLORE) play(c.at - 1, still ? 99 : dt);
       cam.position.copy(c.p); cam.lookAt(c.t);
     }
+    // Whatever was already playing when the camera left carries on to the end.
+    const here = fl ? fl.to : c.at;
+    if (here !== EXPLORE) for (let i = 0; i < 6; i++) if (i !== here - 1 && live.clock[i] > 0 && live.shown[i] < 1) play(i, dt);
     if (c.at === EXPLORE || fl?.to === EXPLORE) for (let i = 0; i < 6; i++) live.shown[i] = Math.min(1, live.shown[i] + dt / 1.5);
     cloudUniforms.uPart.value = c.part;
     look.focus = c.p.distanceTo(c.t); look.blur = c.blur; look.ao = smooth(0.35, 0.9, c.part);

@@ -176,6 +176,7 @@ function useWarmup(home: Geometry, tour: Set<number>) {
       if (ms > BUDGET * 1.5) { quality.samples = 2; ms = await test(); }
       for (let i = 0; i < 3 && ms > BUDGET && quality.scale > 0.6; i++) { quality.scale = Math.max(0.6, quality.scale * clamp(Math.sqrt(BUDGET / ms) * 1.02, 0.6, 0.95)); ms = await test(); }
       if (ms > 20) quality.ao = quality.blur = false;
+      (window as unknown as { __live: unknown }).__live = live;
       (window as unknown as { __quality: unknown }).__quality = Object.assign(quality, { ms, refresh: beat.refresh });
       if (!alive) return;
       const { queued, cut } = useStore.getState();

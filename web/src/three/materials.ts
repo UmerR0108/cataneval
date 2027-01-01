@@ -82,16 +82,27 @@ function groundMaterial() {
 export const groundMat = groundMaterial();
 
 interface Build { g: Uniform<number>; lap: number; drop: number; grow: boolean }
+/** Sheep move in the shader: legs swing from the hip, and the neck and head lower to the grass. */
+const GAIT = /* glsl */ `
+  attribute vec2 part; attribute vec3 aGait;
+  vec3 turnX(vec3 p, float a){ float c = cos(a), s = sin(a); return vec3(p.x, c*p.y - s*p.z, s*p.y + c*p.z); }
+  vec3 gait(vec3 p, float solidPoint){
+    if (part.x > .5) { float front = step(part.x, 2.5), pair = (part.x < 1.5 || part.x > 3.5) ? 0. : 3.1416; vec3 hip = vec3(0., .6, front > .5 ? .3 : -.36)*solidPoint; return turnX(p-hip, sin(aGait.x+pair)*aGait.y)+hip; }
+    if (part.y > 0.) { vec3 neck = vec3(0., .84, .36)*solidPoint; return turnX(p-neck, aGait.z*part.y)+neck; }
+    return p;
+  }`;
+
 /** Solid things. A per-vertex layer picks planks, bark, slate, brick or rock, projected along the nearest axis. */
-export function solid(opts: THREE.MeshStandardMaterialParameters = {}, build?: Build) {
+export function solid(opts: THREE.MeshStandardMaterialParameters = {}, build?: Build, gait = false) {
   const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, ...opts });
   m.onBeforeCompile = (s) => {
     s.uniforms.uTime = time; s.uniforms.uC = maps.color; s.uniforms.uN = maps.normal;
     if (build) { s.uniforms.uG = build.g; s.uniforms.uLap = { value: build.lap }; s.uniforms.uDrop = { value: build.drop }; }
     s.vertexShader = s.vertexShader
-      .replace("#include <common>", `#include <common>\nattribute float sway, tex; uniform float uTime; varying vec3 vWP, vLP, vLN; flat varying float vTex;${build ? ARRIVE_HEAD : ""}`)
+      .replace("#include <common>", `#include <common>\nattribute float sway, tex; uniform float uTime; varying vec3 vWP, vLP, vLN; flat varying float vTex;${build ? ARRIVE_HEAD : ""}${gait ? GAIT : ""}`)
+      .replace("#include <beginnormal_vertex>", `#include <beginnormal_vertex>${gait ? "\nobjectNormal = gait(objectNormal, 0.);" : ""}`)
       .replace("#include <begin_vertex>", `#include <begin_vertex>
-        mat4 wm = modelMatrix; vLP = position; vLN = normal; vTex = tex;
+        mat4 wm = modelMatrix; vLP = position; vLN = normal; vTex = tex;${gait ? "\ntransformed = gait(transformed, 1.);" : ""}
         #ifdef USE_INSTANCING
           wm = modelMatrix*instanceMatrix;
           vLP *= vec3(length(instanceMatrix[0].xyz), length(instanceMatrix[1].xyz), length(instanceMatrix[2].xyz)); vLP += instanceMatrix[3].yzx*.7;
@@ -103,7 +114,7 @@ export function solid(opts: THREE.MeshStandardMaterialParameters = {}, build?: B
         vec3 an = abs(vLN);
         sUv = an.y > .72 ? vLP.xz : an.x > an.z ? vec2(vLP.z,-vLP.y) : vec2(vLP.x,-vLP.y);
         float T = floor(vTex+.5);
-        sUv *= T < 4.5 ? .42 : T < 6.5 ? .8 : T < 7.5 ? .5 : T < 8.5 ? .55 : .42;
+        sUv *= T < 4.5 ? .42 : T < 6.5 ? .8 : T < 7.5 ? .5 : T < 8.5 ? .55 : T < 10.5 ? .42 : 1.35;
         // Sampled outside the branch so the mip level stays right at edges.
         vec3 sc = texture(uC, vec3(sUv, max(T,0.))).rgb*4.; vec3 sn3 = texture(uN, vec3(sUv, max(T,0.))).rgb;
         if (T > -.5) { diffuseColor.rgb *= mix(vec3(1.), sc, .8); sN = sn3; }
@@ -117,7 +128,7 @@ export function solid(opts: THREE.MeshStandardMaterialParameters = {}, build?: B
           normal = normalize(normal + (Tg*(sN.x*2.-1.) - Bt*(sN.y*2.-1.))*k*.9);
         }`);
   };
-  m.customProgramCacheKey = () => `solid${build ? (build.grow ? "g" : "d") : ""}`;
+  m.customProgramCacheKey = () => `solid${build ? (build.grow ? "g" : "d") : ""}${gait ? "s" : ""}`;
   return m;
 }
 /** Shadows for parts that are still arriving. */
@@ -130,6 +141,13 @@ export function solidDepth(build: Build) {
   m.customProgramCacheKey = () => `depth${build.grow}`;
   return m;
 }
+export const sheepMat = solid({ roughness: 0.95 }, undefined, true);
+export const sheepDepth = (() => {
+  const m = new THREE.MeshDepthMaterial();
+  m.onBeforeCompile = (s) => { s.vertexShader = s.vertexShader.replace("#include <common>", `#include <common>\n${GAIT}`).replace("#include <begin_vertex>", "#include <begin_vertex>\ntransformed = gait(transformed, 1.);"); };
+  m.customProgramCacheKey = () => "sheepdepth";
+  return m;
+})();
 export const decoMat = solid({ side: THREE.DoubleSide });
 export const pieceMat = solid({ roughness: 0.62 });
 export const ghostMat = solid({ roughness: 0.6, transparent: true, opacity: 0.72, depthWrite: true });

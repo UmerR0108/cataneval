@@ -71,7 +71,7 @@ const tasks = [
     await p.mouse.wheel(0, 40); await p.waitForTimeout(1500);
     for (let i = 0; i < 25; i++) { await p.mouse.wheel(0, 120); await p.waitForTimeout(40); }
     ok("words clear the view during the flight", !(await p.locator("h1").isVisible()) && !(await card(p, "300 decisions to get right").isVisible()));
-    await p.waitForTimeout(6000);
+    await p.waitForTimeout(9000);
     ok("one small scroll lands on the forest, extra scrolling changes nothing", await card(p, "300 decisions to get right").isVisible());
     // A trackpad flick: a burst that keeps coasting well past arrival.
     for (let i = 0; i < 70; i++) { await p.mouse.wheel(0, Math.max(1, 90 * 0.94 ** i)); await p.waitForTimeout(45); }
@@ -79,17 +79,37 @@ const tasks = [
     ok("a coasting flick moves one stop", await card(p, "Every move, played out 128 times").isVisible());
     // Flick again while the last flick is still coasting: no pause in between.
     const flick = async (n, top) => { for (let i = 0; i < n; i++) { await p.mouse.wheel(0, Math.max(2, top * 0.93 ** i)); await p.waitForTimeout(40); } };
-    await flick(60, 45); await flick(60, 45); await p.waitForTimeout(1500);
-    ok("a new flick during the coast counts", await card(p, "Which gaps are real").isVisible());
-    await p.keyboard.press("ArrowUp"); await p.waitForTimeout(3600); await p.keyboard.press("ArrowUp"); await p.waitForTimeout(3600);
-    await p.keyboard.press("ArrowDown"); await p.waitForTimeout(3600);
+    await p.waitForTimeout(2500); await flick(50, 45); await p.waitForTimeout(3500); await flick(40, 30); await flick(40, 45); await p.waitForTimeout(6200);
+    ok("after the pause a flick counts, and the one during it does not", await card(p, "Which gaps are real").isVisible());
+  },
+  async () => { // keys, scrolling back, buttons
+    const p = await open("");
+    await p.mouse.move(600, 500); await p.keyboard.press("ArrowDown"); await p.waitForTimeout(11000); await p.keyboard.press("ArrowDown"); await p.waitForTimeout(6200);
+    await p.keyboard.press("ArrowDown"); await p.waitForTimeout(6200);
     ok("arrow key moves one stop", await card(p, "The score is gain over random").isVisible());
-    await p.mouse.wheel(0, -100); await p.waitForTimeout(3600);
+    await p.mouse.wheel(0, -100); await p.waitForTimeout(6200);
     ok("scrolling up goes back", await card(p, "Every move, played out 128 times").isVisible());
-    await p.getByRole("button", { name: "Wheat fields", exact: true }).last().click(); await p.waitForTimeout(3600);
+    await p.getByRole("button", { name: "Wheat fields", exact: true }).last().click(); await p.waitForTimeout(6200);
     ok("the card's button moves on", await card(p, "The score is gain over random").isVisible());
     await p.getByRole("button", { name: "CatanEval" }).click(); await p.waitForTimeout(5000);
     ok("the name returns to the sky", await p.locator("h1").isVisible());
+  },
+  async () => { // a tile holds for a moment, and its exhibit always plays to the end
+    const p = await open(""), at = (i) => p.evaluate((i) => [window.__live.shown[i], window.__live.clock[i]], i);
+    await p.mouse.move(600, 500); await p.mouse.wheel(0, 100);
+    await card(p, "300 decisions to get right").waitFor({ state: "visible", timeout: 12000 });
+    const t0 = Date.now(), runs = []; let prev = (await at(0))[0];
+    while (Date.now() - t0 < 1900) { await p.mouse.wheel(0, 120); await p.waitForTimeout(100); const [v] = await at(0); runs.push(v > prev || v === 1); prev = v; }
+    ok("scrolling while an exhibit plays never stops it", runs.every(Boolean), `(${runs.length} samples)`);
+    ok("scrolls in the first two seconds do not leave the tile", await card(p, "300 decisions to get right").isVisible());
+    await p.keyboard.press("ArrowDown"); await p.waitForTimeout(100);
+    ok("nor does a key", await card(p, "300 decisions to get right").isVisible());
+    await p.waitForTimeout(2500); await p.mouse.wheel(0, 120);
+    await card(p, "Every move, played out 128 times").waitFor({ state: "visible", timeout: 6000 }); await p.waitForTimeout(300);
+    const [half] = await at(1);
+    await p.getByRole("button", { name: "Wheat fields", exact: true }).last().click(); await p.waitForTimeout(500);
+    const [more] = await at(1); await p.waitForTimeout(3500);
+    ok("leaving early with the button lets the exhibit finish", half < 1 && more > half && (await at(1))[0] === 1, `(${half.toFixed(2)}, ${more.toFixed(2)}, then ${(await at(1))[0]})`);
   },
   async () => { // phone: swipe; and a scroll made before loading has finished is kept
     const p = await (await b.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true })).newPage();
@@ -98,7 +118,7 @@ const tasks = [
     const swipe = (d) => p.evaluate((d) => { const t = (y) => new Touch({ identifier: 1, target: document.body, clientX: 180, clientY: y }); dispatchEvent(new TouchEvent("touchstart", { touches: [t(500)], changedTouches: [t(500)] })); dispatchEvent(new TouchEvent("touchend", { touches: [], changedTouches: [t(500 - d)] })); }, d);
     await swipe(140); await p.waitForTimeout(150);
     ok("an early swipe says it is getting ready", await p.getByText("Setting up the board").isVisible());
-    await ready(p); await p.waitForTimeout(9000);
+    await ready(p); await p.waitForTimeout(11000);
     ok("then plays by itself", await card(p, "300 decisions to get right").isVisible());
     await swipe(140); await p.waitForTimeout(3600);
     ok("swipe moves one stop", await card(p, "Every move, played out 128 times").isVisible());

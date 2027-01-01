@@ -6,8 +6,9 @@ import { PHASES, RES, RES_HEX, agent, pct, type Data } from "@/lib/data";
 import { live, useStore } from "@/lib/store";
 import { decoMat, solid, solidDepth, time } from "./materials";
 import { SEAT_HEX, robberGeo } from "./pieces";
+import { sheep } from "./sheep";
 import { Pin } from "./pins";
-import { Bag, TEX, box, clamp, logGeo, nugget, rng, sheepGeo, smooth, stalkGeo } from "./terrain";
+import { Bag, TEX, box, clamp, logGeo, nugget, rng, smooth, stalkGeo } from "./terrain";
 
 const Y = 0.12;
 /** 0 to 1 as exhibit `i` plays; the camera rig starts the clock on arrival. */
@@ -39,7 +40,7 @@ function Label({ at, stop, from = 0, children, className = "" }: { at: [number, 
   const on = useRef(-1);
   useFrame(() => {
     if (!ref.current) return;
-    const s = useStore.getState(), g = smooth(from, from + 0.05, progress(stop)) * (s.stop === stop + 1 ? 1 : 0);
+    const s = useStore.getState(), g = smooth(from, from + 0.05, progress(stop)) * (s.stop === stop + 1 && live.clock[stop] > 0 ? 1 : 0);
     if (g !== on.current) ref.current.style.opacity = String((on.current = g));
   });
   return <Pin at={at} className="" show={() => useStore.getState().stop === stop + 1}><div ref={ref} className={`tag ${className}`} style={{ opacity: 0 }}>{children}</div></Pin>;
@@ -151,8 +152,8 @@ function Tracks({ data }: { data: Data }) {
 }
 
 /** Four sheep around a stump, speaking lines from the first recorded game. */
-const FLOCK = [["BLUE", -2.7, -1.6], ["WHITE", 2.7, -1.7], ["RED", -1.7, -4.5], ["ORANGE", 1.9, -4.4]] as const;
-const bigSheep = Object.fromEntries(FLOCK.map(([c]) => [c, sheepGeo(SEAT_HEX[c])]));
+const FLOCK = [["BLUE", -2.9, -0.9], ["WHITE", 2.9, -1.1], ["RED", -2.1, -4.7], ["ORANGE", 2.1, -4.7]] as const;
+const bigSheep = Object.fromEntries(FLOCK.map(([c]) => [c, sheep(1, SEAT_HEX[c])]));
 const stump = (() => {
   const b = new Bag();
   b.add(new THREE.CylinderGeometry(1, 1.18, 0.7, 22), { p: [0, 0.3, 0] }, "#94704f", { tex: TEX.bark });
@@ -174,14 +175,18 @@ function Market({ data }: { data: Data }) {
       const o = refs.current[c];
       if (!o) continue;
       const talking = t > 0.2 && lines[k].who === c, w = still ? 0 : time.value, arrive = still ? 1 : smooth(0, 0.3, t);
-      o.position.set(x * (1 + (1 - arrive) * 0.9), Y + (still ? 0 : Math.abs(Math.sin(w * (arrive < 1 ? 9 : 5))) * (arrive < 1 ? 0.12 : talking ? 0.14 : 0)), -3 + (z + 3) * (1 + (1 - arrive) * 0.9));
-      o.rotation.set(0, Math.atan2(-x, -3 - z) + Math.sin(w * 0.7 + x) * 0.12, 0);
+      const walking = arrive < 1 && arrive > 0 ? 1 : 0;
+      o.position.set(x * (1 + (1 - arrive) * 0.9), Y, -3 + (z + 3) * (1 + (1 - arrive) * 0.9));
+      o.rotation.set(0, Math.atan2(-x, -3 - z) + (still ? 0 : Math.sin(w * 0.5 + x) * 0.07), 0);
+      // Walk in, then the speaker lifts and nods its head while the others listen.
+      const nod = still ? 0 : talking ? -0.16 + Math.sin(w * 7) * 0.07 : 0.1 + Math.sin(w * 0.6 + x * 2) * 0.09;
+      bigSheep[c].pose(0, w * 9 + x, 0.42 * walking, nod); bigSheep[c].update();
     }
   });
   return (
     <group>
       <mesh geometry={stump} material={decoMat} position={[0, Y, -3]} castShadow receiveShadow />
-      {FLOCK.map(([c]) => <group key={c} ref={(o) => { refs.current[c] = o; }} scale={1.55}><mesh geometry={bigSheep[c]} material={decoMat} castShadow receiveShadow /></group>)}
+      {FLOCK.map(([c]) => <group key={c} ref={(o) => { refs.current[c] = o; }} scale={1.55}><primitive object={bigSheep[c].mesh} /></group>)}
       {FLOCK.map(([c, x, z]) => <Label key={c} stop={4} from={0.1} at={[x, 0.1, z + 1.15]} className="tag-seat"><i style={{ background: SEAT_HEX[c] }} />{agent(g.seats.find((s) => s.color === c)!.agent).short}</Label>)}
       <Speech lines={lines} />
     </group>

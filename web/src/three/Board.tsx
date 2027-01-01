@@ -5,10 +5,11 @@ import * as THREE from "three";
 import type { BoardState, Coord, Geometry, Move, Tile } from "@/lib/data";
 import { cap } from "@/lib/data";
 import { EXPLORE, STOP_NAMES, TERRAINS, goTo, touch, useStore } from "@/lib/store";
+import { sheep, type Herd } from "./sheep";
 import { decoMat, ghostMat, groundMat, leafMat, pieceMat, time } from "./materials";
 import { Pin } from "./pins";
 import { boatGeo, cityGeo, roadGeo, robberGeo, settlementGeo, type Seat } from "./pieces";
-import { Bag, S, TEX, TOKEN_Z, box, heightAt, rng, sheepGeo, smooth, tileGeometry, type Terrain } from "./terrain";
+import { Bag, S, TEX, TOKEN_Z, box, heightAt, rng, smooth, tileGeometry, type Terrain } from "./terrain";
 
 const variantOf = (t: Tile) => (t.id * 7 + (t.number ?? 0)) % 3;
 export const xz = (p: [number, number]): [number, number] => [p[0] * S, p[1] * S];
@@ -67,14 +68,13 @@ function Token({ tile, lit }: { tile: Tile; lit: boolean }) {
 }
 const v0 = new THREE.Vector3();
 
-const flockGeo = sheepGeo();
 function Flock({ res, variant, story }: { res: Terrain; variant: number; story: boolean }) {
-  const ref = useRef<THREE.InstancedMesh>(null!);
   const still = useStore((s) => s.still);
   const herd = useMemo(() => {
     const r = rng(variant + 77), homes = story ? [[-5.4, 5], [5.6, 4.6], [-3.4, -6.8], [4, -7.2], [0.4, -7.4]] : [[-3.8, 0.4], [0.6, -2], [4.2, 1.2], [-1.2, -5], [4.4, -4.4], [-5, -3.6]];
     return homes.map(([x, z]) => ({ x, z, r: story ? 0.6 : 1.1 + r() * 0.5, w: (0.1 + r() * 0.1) * (r() > 0.5 ? 1 : -1), a: r() * 6.28, s: 0.72 + r() * 0.2 }));
   }, [variant, story]);
+  const flock: Herd = useMemo(() => sheep(herd.length), [herd]);
   const o = useMemo(() => new THREE.Object3D(), []);
   useFrame(() => {
     const t = still ? 0 : time.value;
@@ -82,15 +82,19 @@ function Flock({ res, variant, story }: { res: Terrain; variant: number; story: 
       // Walk, then stop to graze: the phase eases to a halt twice per loop.
       const ph = h.a + h.w * t * 2, a = ph + 0.5 * Math.sin(ph * 2), moving = 1 + Math.cos(ph * 2);
       const x = h.x + Math.cos(a) * h.r, z = h.z + Math.sin(a) * h.r * 0.8;
-      o.position.set(x, heightAt(res, variant, story, x, z) + Math.abs(Math.sin(t * 5 + i)) * 0.05 * moving, z);
-      o.rotation.set(moving < 0.35 ? 0.16 : 0, Math.atan2(-Math.sin(a) * h.w, Math.cos(a) * 0.8 * h.w), Math.sin(t * 5 + i) * 0.03 * moving);
+      const step = (t + i * 1.7) * 5.2, go = Math.min(1, moving);
+      o.position.set(x, heightAt(res, variant, story, x, z) + Math.abs(Math.sin(step)) * 0.018 * go, z);
+      o.rotation.set(0, Math.atan2(-Math.sin(a) * h.w, Math.cos(a) * 0.8 * h.w), Math.sin(step) * 0.018 * go);
       o.scale.setScalar(h.s);
       o.updateMatrix();
-      ref.current.setMatrixAt(i, o.matrix);
+      flock.mesh.setMatrixAt(i, o.matrix);
+      // Head down to graze whenever it stands still, with small bites.
+      const graze = 1 - smooth(0.25, 0.8, moving);
+      flock.pose(i, step, 0.42 * go, graze * (1.02 + Math.sin(t * 6 + i) * 0.05) + Math.sin(t * 0.8 + i * 2) * 0.06);
     });
-    ref.current.instanceMatrix.needsUpdate = true;
+    flock.update();
   });
-  return <instancedMesh ref={ref} args={[flockGeo, decoMat, herd.length]} castShadow receiveShadow frustumCulled={false} />;
+  return <primitive object={flock.mesh} />;
 }
 
 const millGeo = (() => {
