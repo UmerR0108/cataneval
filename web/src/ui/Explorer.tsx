@@ -18,7 +18,7 @@ export function Explorer({ data }: { data: Data }) {
           <Button size="icon-sm" variant="ghost" aria-label="Reset view" onClick={() => live.controls?.reset()}><RotateCcw /></Button>
         </div>
         {mode === "replays" ? <ReplayBar data={data} /> : (
-          <p className="self-start rounded-md bg-white px-3 py-1.5 text-[13px] text-muted-foreground shadow-sm max-lg:hidden">
+          <p className="self-start select-none rounded-md bg-white px-3 py-1.5 text-[13px] text-muted-foreground shadow-sm max-lg:hidden">
             {mode === "leaderboard" ? "Drag to spin, scroll to zoom. Click a terrain to see what it explains." : "Drag to spin, scroll to zoom. Point at a disc to preview that move, and click to choose it."}
           </p>
         )}

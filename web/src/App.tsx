@@ -34,7 +34,7 @@ function useSteps(ready: boolean) {
     const overPanel = (t: EventTarget | null) => t instanceof Element && !!t.closest(".scroller, [role=listbox], [role=dialog]");
     addEventListener("wheel", (e) => {
       touch();
-      const now = e.timeStamp, fresh = now - last > 160, dy = e.deltaMode ? e.deltaY * 30 : e.deltaY;
+      const now = e.timeStamp, gap = now - last, fresh = gap > 160, dy = e.deltaMode ? e.deltaY * 30 : e.deltaY;
       last = now;
       if (e.ctrlKey) return;
       if (useStore.getState().stop === EXPLORE) { if (!overPanel(e.target)) live.controls?.zoom(Math.exp(Math.max(-60, Math.min(60, dy)) * 0.0022)); return; }
@@ -42,7 +42,8 @@ function useSteps(ready: boolean) {
       // when it follows a pause, picks up speed again, or is a real wheel notch.
       const size = Math.abs(dy);
       if (live.busy || waiting() || now - moved < 450) { pull = Infinity; low = size; return; }
-      if (fresh) pull = 0;
+      // A stutter in the tail of a flick is not a pause: it has to be a longer one, or a bigger scroll than the tail was.
+      if (fresh && (pull !== Infinity || gap > 450 || size > low * 1.6 + 5)) pull = 0;
       else if (pull === Infinity) { if (size < 60 && size < low * 1.6 + 5) { low = Math.min(low, size); return; } pull = 0; }
       pull += dy;
       if (Math.abs(pull) >= 12) { nudge(pull > 0 ? 1 : -1); pull = Infinity; low = size; moved = now; }

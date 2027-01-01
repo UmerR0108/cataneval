@@ -60,7 +60,8 @@
     }
 }
 html, body { height: 100%; overflow: hidden; overscroll-behavior: none; }
-html { background: #a9cde4; }
+html { background: #a9cde4; caret-color: transparent; }
+input, textarea { caret-color: auto; }
 body { background: transparent; -webkit-font-smoothing: antialiased; }
 h1, h2, h3 { text-wrap: balance; }
 

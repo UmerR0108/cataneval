@@ -68,13 +68,13 @@ const tasks = [
   async () => { // one scroll plays the whole opening, however it is done
     const p = await open("");
     await p.mouse.move(600, 500);
-    await p.mouse.wheel(0, 40); await p.waitForTimeout(1500);
-    for (let i = 0; i < 25; i++) { await p.mouse.wheel(0, 120); await p.waitForTimeout(40); }
-    ok("words clear the view during the flight", !(await p.locator("h1").isVisible()) && !(await card(p, "300 decisions to get right").isVisible()));
+    await p.mouse.wheel(0, 40); await p.waitForTimeout(1000);
+    for (let i = 0; i < 12; i++) { await p.mouse.wheel(0, 120); await p.waitForTimeout(40); }
+    ok("words clear the view during the flight", !(await p.locator("h1").isVisible()) && !(await card(p, "300 decisions to get right").isVisible())); for (let i = 0; i < 25; i++) { await p.mouse.wheel(0, 120); await p.waitForTimeout(40); }
     await p.waitForTimeout(9000);
     ok("one small scroll lands on the forest, extra scrolling changes nothing", await card(p, "300 decisions to get right").isVisible());
     // A trackpad flick: a burst that keeps coasting well past arrival.
-    for (let i = 0; i < 70; i++) { await p.mouse.wheel(0, Math.max(1, 90 * 0.94 ** i)); await p.waitForTimeout(45); }
+    for (let i = 0; i < 70; i++) { await p.mouse.wheel(0, Math.max(1, 90 * 0.94 ** i)); await p.waitForTimeout(i === 55 ? 250 : 45); }
     await p.waitForTimeout(900);
     ok("a coasting flick moves one stop", await card(p, "Every move, played out 128 times").isVisible());
     // Flick again while the last flick is still coasting: no pause in between.
@@ -110,6 +110,17 @@ const tasks = [
     await p.getByRole("button", { name: "Wheat fields", exact: true }).last().click(); await p.waitForTimeout(500);
     const [more] = await at(1); await p.waitForTimeout(3500);
     ok("leaving early with the button lets the exhibit finish", half < 1 && more > half && (await at(1))[0] === 1, `(${half.toFixed(2)}, ${more.toFixed(2)}, then ${(await at(1))[0]})`);
+  },
+  async () => { // scrolling down again while the sky is still arriving
+    const p = await open("");
+    await p.mouse.move(600, 500); await p.keyboard.press("ArrowDown"); await p.waitForTimeout(9500);
+    await p.keyboard.press("ArrowUp"); await p.waitForTimeout(300);
+    let on = true; const roll = (async () => { while (on) { await p.mouse.wheel(0, 70); await p.waitForTimeout(25); } })();
+    await p.locator("h1").waitFor({ state: "visible" }); await p.locator("h1").waitFor({ state: "hidden", timeout: 12000 });
+    const t0 = Date.now(); await card(p, "300 decisions to get right").waitFor({ state: "visible", timeout: 12000 }); const took = Date.now() - t0;
+    on = false; await roll;
+    ok("nonstop scrolling from the sky still plays the whole way down", took > 3200, `(${took} ms after the title left)`);
+    ok("no typing cursor on plain text", await p.evaluate(() => getComputedStyle(document.querySelector("h1")).caretColor === "rgba(0, 0, 0, 0)"));
   },
   async () => { // phone: swipe; and a scroll made before loading has finished is kept
     const p = await (await b.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true })).newPage();

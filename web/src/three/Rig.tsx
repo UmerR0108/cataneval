@@ -64,7 +64,9 @@ export function Rig({ stops }: { stops: [number, number][] }) {
   const zoomTo = useRef(0);
 
   const start = (to: number, dur?: number) => {
-    const c = s.current, here: Pose = { p: c.p.clone(), t: c.t.clone() }, goal = poses[to], from = c.at;
+    const c = s.current, here: Pose = { p: c.p.clone(), t: c.t.clone() }, goal = poses[to];
+    // Nearly back in the sky counts as the sky, so leaving again always plays the full way down.
+    const from = c.flight?.to === 0 && c.part < 0.5 ? 0 : c.at;
     const keys: Key[] = [{ at: 0, ...here }];
     let time = dur ?? 0;
     if (!dur) {
@@ -74,7 +76,7 @@ export function Rig({ stops }: { stops: [number, number][] }) {
         const direct = to === EXPLORE, end = direct ? 1 : 0.7;
         keys.push({ at: 0.27 * end, p: v(0, 196, 150), t: v(0, 60, 22) }, { at: 0.56 * end, p: v(-4, 158, 112), t: v(0, 4, 5) });
         if (!direct) keys.push({ at: 0.82 * end, p: reveal(0.84, -0.1), t: v(0, -2, 3) }, { at: end, p: reveal(0.74, -0.04), t: v(goal.t.x * 0.25, -1, 3 + goal.t.z * 0.25) });
-        time = direct ? 4.8 : 6.2;
+        time = direct ? 4.3 : 5.4;
       } else if (to === 0) {
         keys.push({ at: 0.55, p: v(0, 190, 150), t: v(0, 90, 30) });
         time = 4.2;
@@ -130,7 +132,7 @@ export function Rig({ stops }: { stops: [number, number][] }) {
       c.blur = fl.blur + (blurAt(fl.to) - fl.blur) * late;
       c.part = fl.to === 0 ? Math.min(fl.part0, 1 - smooth(0.35, 0.95, f)) : Math.max(fl.part0, smooth(fl.to === EXPLORE ? 0.1 : 0.07, fl.to === EXPLORE ? 0.88 : 0.66, f));
       look.mist = 0.22 * Math.exp(-(((c.p.y - 131) / 12) ** 2)) * (1 - smooth(0.55, 1, c.part)) * (fl.to === 0 || fl.from === 0 ? 1 : 0);
-      if (f >= HANDOVER) { live.busy = false; if (useStore.getState().landed !== fl.to) { live.openAt = performance.now() + PAUSE; useStore.setState({ landed: fl.to }); } }
+      if (f >= HANDOVER && fl.to !== 0) { live.busy = false; if (useStore.getState().landed !== fl.to) { live.openAt = performance.now() + PAUSE; useStore.setState({ landed: fl.to }); } }
       // Back at a tile already seen: its exhibit packs up on the way in, then plays again.
       if (fl.to >= 1 && fl.to < EXPLORE) { const i = fl.to - 1; if (f > 0.72) play(i, dt); else { live.clock[i] = 0; live.shown[i] = Math.max(0, live.shown[i] - dt / 0.8); } }
       cam.position.copy(c.p); cam.lookAt(c.t);
