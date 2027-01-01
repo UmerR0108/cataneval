@@ -25,7 +25,7 @@ function along(keys: Key[], f: number, pick: "p" | "t", out: THREE.Vector3) {
 }
 
 interface Flight { keys: Key[]; dur: number; t: number; to: number; from: number; ox: number; oy: number; blur: number; part0: number }
-const EXHIBIT_SECONDS = [3.2, 3.4, 3, 3.3, 3, 3];
+const EXHIBIT_SECONDS = [3.2, 2.4, 3, 3.3, 3, 3];
 /** Minimum time at a tile before the next scroll counts. */
 const PAUSE = 2500;
 /** When two flights in a row are asked for, the next may begin once this much has played. */
@@ -74,7 +74,7 @@ export function Rig({ stops }: { stops: [number, number][] }) {
         const direct = to === EXPLORE, end = direct ? 1 : 0.7;
         keys.push({ at: 0.27 * end, p: v(0, 196, 150), t: v(0, 60, 22) }, { at: 0.56 * end, p: v(-4, 158, 112), t: v(0, 4, 5) });
         if (!direct) keys.push({ at: 0.82 * end, p: reveal(0.84, -0.1), t: v(0, -2, 3) }, { at: end, p: reveal(0.74, -0.04), t: v(goal.t.x * 0.25, -1, 3 + goal.t.z * 0.25) });
-        time = direct ? 5.8 : 8;
+        time = direct ? 4.8 : 6.2;
       } else if (to === 0) {
         keys.push({ at: 0.55, p: v(0, 190, 150), t: v(0, 90, 30) });
         time = 4.2;

@@ -34,7 +34,7 @@ function useSteps(ready: boolean) {
     const overPanel = (t: EventTarget | null) => t instanceof Element && !!t.closest(".scroller, [role=listbox], [role=dialog]");
     addEventListener("wheel", (e) => {
       touch();
-      const now = performance.now(), fresh = now - last > 160, dy = e.deltaMode ? e.deltaY * 30 : e.deltaY;
+      const now = e.timeStamp, fresh = now - last > 160, dy = e.deltaMode ? e.deltaY * 30 : e.deltaY;
       last = now;
       if (e.ctrlKey) return;
       if (useStore.getState().stop === EXPLORE) { if (!overPanel(e.target)) live.controls?.zoom(Math.exp(Math.max(-60, Math.min(60, dy)) * 0.0022)); return; }

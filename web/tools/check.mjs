@@ -141,7 +141,9 @@ const tasks = [
     ok("full table", (await p.getByRole("row").count()) === 9);
   },
 ];
-await Promise.all(tasks.map((t) => t().catch((e) => ok("task crashed", false, e.message.slice(0, 300)))));
+// A few pages at a time: more than that and the graphics card slows down enough to distort the scroll timing.
+const left = [...tasks].reverse();
+await Promise.all([1, 2, 3, 4].map(async () => { for (let t; (t = left.shift()); ) await t().catch((e) => ok("task crashed", false, e.message.slice(0, 300))); }));
 ok("no page errors", !errors.length, [...new Set(errors)].join(" | ").slice(0, 600));
 await b.close();
 process.exit(bad ? 1 : 0);
