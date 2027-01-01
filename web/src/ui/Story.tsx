@@ -1,7 +1,7 @@
 import { ArrowDown, ArrowLeft, ArrowRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { RES_HEX } from "@/lib/data";
-import { EXPLORE, STOP_NAMES, TERRAINS, goTo, openMode, useStore } from "@/lib/store";
+import { EXPLORE, STOP_NAMES, TERRAINS, asksForLess, goTo, openMode, setStill, useStore } from "@/lib/store";
 import { cn } from "@/lib/utils";
 
 const COPY: { title: string; body: string[] }[] = [
@@ -46,7 +46,7 @@ function Stops() {
 
 function Hero() {
   const stop = useStore((s) => s.stop), waiting = useStore((s) => !s.ready && s.queued !== null), direct = useStore((s) => s.queued === EXPLORE && s.cut);
-  const on = stop === 0 && !direct;
+  const on = stop === 0 && !direct, still = useStore((s) => s.still);
   return (
     <>
       <section inert={!on} className={cn("absolute inset-0 flex flex-col items-center px-6 pt-[17svh] text-center transition-[opacity,translate,visibility] duration-700 ease-in", on ? "visible opacity-100" : "invisible -translate-y-6 opacity-0")}>
@@ -56,6 +56,7 @@ function Hero() {
           <Button size="lg" className="h-11 px-5 text-base" onClick={() => goTo(1)}>Fly down <ArrowDown /></Button>
           <Button size="lg" variant="outline" className="h-11 border-transparent px-5 text-base" onClick={() => openMode("leaderboard")}>Skip to the board</Button>
         </div>
+        {(asksForLess || still) && <button className="pointer-events-auto mt-5 rounded px-2 py-1 text-[15px] text-[#1f3f50] underline underline-offset-4 hover:text-[#14303f] focus-visible:outline-2" onClick={() => setStill(!still)}>{still ? "Turn on camera flights" : "Prefer less motion? Turn off camera flights"}</button>}
       </section>
       <p role="status" className={cn("absolute inset-x-0 bottom-8 text-center text-[15px] font-medium text-[#14303f] transition-opacity", waiting ? "opacity-100" : "opacity-0")}>{waiting ? "Setting up the board" : ""}</p>
     </>

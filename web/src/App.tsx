@@ -30,7 +30,7 @@ function useSteps(ready: boolean) {
   useEffect(() => {
     if (!ready) return;
     const off = new AbortController(), on = { passive: true, signal: off.signal } as const;
-    let last = 0, pull = 0, y0 = 0, x0 = 0;
+    let last = 0, pull = 0, low = 0, moved = 0, y0 = 0, x0 = 0;
     const overPanel = (t: EventTarget | null) => t instanceof Element && !!t.closest(".scroller, [role=listbox], [role=dialog]");
     addEventListener("wheel", (e) => {
       touch();
@@ -38,11 +38,14 @@ function useSteps(ready: boolean) {
       last = now;
       if (e.ctrlKey) return;
       if (useStore.getState().stop === EXPLORE) { if (!overPanel(e.target)) live.controls?.zoom(Math.exp(Math.max(-60, Math.min(60, dy)) * 0.0022)); return; }
-      if (live.busy) { pull = Infinity; return; }
-      // Trackpads keep coasting after a flick; only a new flick or a real wheel notch counts.
-      if (fresh) pull = 0; else if (pull === Infinity && Math.abs(dy) < 60) return;
-      pull = pull === Infinity ? dy : pull + dy;
-      if (Math.abs(pull) >= 12) { nudge(pull > 0 ? 1 : -1); pull = Infinity; }
+      // Trackpads keep coasting after a flick, always slowing down. So after a step, a scroll counts as new
+      // when it follows a pause, picks up speed again, or is a real wheel notch.
+      const size = Math.abs(dy);
+      if (live.busy || now - moved < 450) { pull = Infinity; low = size; return; }
+      if (fresh) pull = 0;
+      else if (pull === Infinity) { if (size < 60 && size < low * 1.6 + 5) { low = Math.min(low, size); return; } pull = 0; }
+      pull += dy;
+      if (Math.abs(pull) >= 12) { nudge(pull > 0 ? 1 : -1); pull = Infinity; low = size; moved = now; }
     }, on);
     addEventListener("touchstart", (e) => { touch(); y0 = e.touches[0].clientY; x0 = e.touches[0].clientX; }, on);
     addEventListener("touchend", (e) => {

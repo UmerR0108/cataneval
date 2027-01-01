@@ -30,6 +30,16 @@ interface State {
   set: (p: Partial<State>) => void;
   go: (step: number, dir?: number) => void;
 }
+/** Many people have system animations off for speed, so the flights still play for them, with a switch in plain view to stop them. */
+export const asksForLess = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const saved = () => { try { return localStorage.getItem("motion"); } catch { return null; } };
+const startStill = saved() === "off";
+document.documentElement.classList.toggle("still", startStill);
+export function setStill(still: boolean) {
+  try { localStorage.setItem("motion", still ? "off" : "on"); } catch { /* not saved, still applies now */ }
+  document.documentElement.classList.toggle("still", still);
+  useStore.getState().set({ still });
+}
 const params = new URLSearchParams(location.hash.slice(1));
 export const startHash = params;
 export const useStore = create<State>((set, get) => ({
@@ -38,7 +48,7 @@ export const useStore = create<State>((set, get) => ({
   mode: (["leaderboard", "positions", "replays"].includes(params.get("view") ?? "") ? params.get("view") : "leaderboard") as Mode,
   posIdx: 0, hoverMove: null, guess: {}, shown: {}, focusMove: null,
   gameIdx: 0, stepIdx: 0, dir: 0, playing: false, speed: 1150,
-  still: matchMedia("(prefers-reduced-motion: reduce)").matches,
+  still: startStill,
   set: (p) => { touch(); set(p); },
   go: (step, dir = 0) => {
     const { data, gameIdx } = get();

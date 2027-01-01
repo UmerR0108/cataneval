@@ -77,6 +77,11 @@ const tasks = [
     for (let i = 0; i < 70; i++) { await p.mouse.wheel(0, Math.max(1, 90 * 0.94 ** i)); await p.waitForTimeout(45); }
     await p.waitForTimeout(900);
     ok("a coasting flick moves one stop", await card(p, "Every move, played out 128 times").isVisible());
+    // Flick again while the last flick is still coasting: no pause in between.
+    const flick = async (n, top) => { for (let i = 0; i < n; i++) { await p.mouse.wheel(0, Math.max(2, top * 0.93 ** i)); await p.waitForTimeout(40); } };
+    await flick(60, 45); await flick(60, 45); await p.waitForTimeout(1500);
+    ok("a new flick during the coast counts", await card(p, "Which gaps are real").isVisible());
+    await p.keyboard.press("ArrowUp"); await p.waitForTimeout(3600); await p.keyboard.press("ArrowUp"); await p.waitForTimeout(3600);
     await p.keyboard.press("ArrowDown"); await p.waitForTimeout(3600);
     ok("arrow key moves one stop", await card(p, "The score is gain over random").isVisible());
     await p.mouse.wheel(0, -100); await p.waitForTimeout(3600);
@@ -102,7 +107,15 @@ const tasks = [
   async () => { // reduced motion, reading order
     const p = await open("", { reducedMotion: "reduce" });
     ok("one h1", (await p.locator("h1").count()) === 1);
-    await p.getByRole("button", { name: "Skip to the board" }).click(); await p.waitForTimeout(1200);
+    await p.mouse.move(600, 500); await p.mouse.wheel(0, 100); await p.waitForTimeout(2500);
+    ok("flights play even when system animations are off", !(await p.locator("h1").isVisible()) && !(await card(p, "300 decisions to get right").isVisible()));
+    await p.waitForTimeout(6500); await p.getByRole("button", { name: "Back" }).first().click(); await p.waitForTimeout(5000);
+    await p.getByRole("button", { name: /Turn off camera flights/ }).click();
+    await p.mouse.wheel(0, 100); await p.waitForTimeout(700);
+    ok("with flights off, a scroll cuts to the stop", await card(p, "300 decisions to get right").isVisible());
+    await p.mouse.wheel(0, 100); await p.waitForTimeout(700);
+    ok("and the next scroll moves on", await card(p, "Every move, played out 128 times").isVisible());
+    await p.getByRole("button", { name: "Leaderboard" }).click(); await p.waitForTimeout(1200);
     ok("skip reaches the leaderboard", await p.getByText("Gemini and Opus 5 tie for first").isVisible());
     await p.getByRole("tab", { name: "All numbers" }).click();
     ok("full table", (await p.getByRole("row").count()) === 9);

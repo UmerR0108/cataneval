@@ -84,4 +84,4 @@ h1, h2, h3 { text-wrap: balance; }
   .bubble { width: 160px; font-size: 11px; } .bubble-lg { width: 230px; font-size: 12.5px; }
 }
 .scroller { scrollbar-width: thin; scrollbar-color: #b9c8d0 transparent; }
-@media (prefers-reduced-motion: reduce) { *, ::before, ::after { animation: none !important; transition: none !important; } }
+html.still *, html.still ::before, html.still ::after { animation: none !important; transition: none !important; }
