@@ -33,7 +33,7 @@ function Stops() {
   const stop = useStore((s) => s.stop), warm = useStore((s) => !s.ready);
   const on = stop >= 1 && stop < EXPLORE;
   return (
-    <nav aria-label="Terrain stops" inert={!on} className={cn("absolute bottom-5 left-5 z-20 flex gap-1 rounded-md bg-white p-1 shadow-sm transition-opacity duration-300 max-lg:hidden", on ? "pointer-events-auto visible opacity-100" : warm ? "opacity-[0.01]" : "invisible opacity-0")}>
+    <nav id="stops" aria-label="Terrain stops" inert={!on} className={cn("absolute bottom-5 left-5 z-20 flex gap-1 rounded-md bg-white p-1 shadow-sm transition-opacity duration-300 max-lg:hidden", on ? "pointer-events-auto visible opacity-100" : warm ? "opacity-[0.01]" : "invisible opacity-0")}>
       {TERRAINS.map((s, i) => (
         <button key={s} onClick={() => goTo(i + 1)} aria-current={stop === i + 1 ? "step" : undefined}
           className={cn("flex items-center gap-2 rounded px-2.5 py-1.5 text-[13px] font-medium text-muted-foreground hover:text-foreground focus-visible:outline-2", stop === i + 1 && "bg-secondary text-foreground")}>
@@ -75,8 +75,8 @@ export function Story() {
       {COPY.map((c, i) => {
         const on = landed === i + 1;
         return (
-          <article key={c.title} inert={!on} aria-labelledby={`t-${i}`}
-            className={cn("absolute inset-x-4 bottom-4 max-h-[46svh] overflow-y-auto rounded-lg bg-white shadow-lg transition-[opacity,visibility] sm:inset-x-6 sm:bottom-6 lg:inset-x-auto lg:top-1/2 lg:right-12 lg:bottom-auto lg:max-h-[80svh] lg:w-[370px] lg:-translate-y-1/2",
+          <article key={c.title} id={`card-${i + 1}`} inert={!on} aria-labelledby={`t-${i}`}
+            className={cn("absolute inset-x-4 bottom-4 max-h-[46svh] overflow-y-auto rounded-lg bg-white shadow-lg transition-[opacity,visibility] sm:inset-x-6 sm:bottom-6 side:inset-x-auto side:top-1/2 side:right-4 side:bottom-auto side:max-h-[min(80svh,calc(100svh-8rem))] side:w-[clamp(270px,32vw,370px)] side:-translate-y-1/2 xl:right-12",
               on ? "pointer-events-auto visible opacity-100 duration-500" : warm ? "visible opacity-[0.01]" : "invisible opacity-0 duration-200")}>
             <div className="h-2" style={{ background: RES_HEX[TERRAINS[i]] }} />
             <div className="p-5 sm:p-6">

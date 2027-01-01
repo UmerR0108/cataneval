@@ -10,7 +10,7 @@ import { ReplayBar, ReplayPanel } from "./ReplayPanel";
 export function Explorer({ data }: { data: Data }) {
   const mode = useStore((s) => s.mode), on = useStore((s) => s.landed === EXPLORE);
   return (
-    <section aria-label="Explore the board" inert={!on} className={cn("absolute inset-0 grid transition-[opacity,visibility] duration-500", on ? "visible opacity-100" : "invisible opacity-0", "h-full grid-rows-[50svh_1fr] lg:grid-cols-[1fr_460px] lg:grid-rows-1")}>
+    <section aria-label="Explore the board" inert={!on} className={cn("absolute inset-0 grid transition-[opacity,visibility] duration-500", on ? "visible opacity-100" : "invisible opacity-0", "h-full grid-rows-[50svh_1fr] side:grid-cols-[1fr_clamp(300px,42vw,460px)] side:grid-rows-1")}>
       <div className="relative flex min-w-0 flex-col justify-end p-3 sm:p-5">
         <div className="pointer-events-auto absolute top-16 left-2.5 flex flex-col gap-1 rounded-md bg-white p-1 shadow-sm sm:left-5">
           <Button size="icon-sm" variant="ghost" aria-label="Zoom in" onClick={() => live.controls?.zoom(0.8)}><Plus /></Button>
@@ -23,7 +23,7 @@ export function Explorer({ data }: { data: Data }) {
           </p>
         )}
       </div>
-      <div className="scroller pointer-events-auto min-h-0 overflow-y-auto bg-white shadow-xl lg:pt-14">
+      <div id="explore-panel" className="scroller pointer-events-auto min-h-0 overflow-y-auto bg-white shadow-xl side:pt-14">
         {mode === "leaderboard" && <LeaderboardPanel lb={data.lb} />}
         {mode === "positions" && <PositionPanel data={data} />}
         {mode === "replays" && <ReplayPanel data={data} />}

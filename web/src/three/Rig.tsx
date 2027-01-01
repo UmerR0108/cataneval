@@ -1,9 +1,10 @@
 /** The camera. Every move is a timed flight along a smooth path, so how someone scrolls never changes how it looks. */
 import { OrbitControls } from "@react-three/drei";
 import { useFrame, useThree } from "@react-three/fiber";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import type { OrbitControls as OrbitImpl } from "three-stdlib";
+import { isSide, room, roomAt, type Room } from "@/lib/layout";
 import { EXPLORE, live, touch, useStore } from "@/lib/store";
 import { cloudUniforms, time } from "./materials";
 import { look, settleQuality } from "./post";
@@ -30,29 +31,61 @@ const EXHIBIT_SECONDS = [3.2, 2.4, 3, 3.3, 3, 3];
 const PAUSE = 2500;
 /** When two flights in a row are asked for, the next may begin once this much has played. */
 const HANDOVER = 0.84;
+/** What has to stay in view at each stop, in tile units: [x from, x to, top, z from, z to], then labels as [x, y, z, half width px, half height px]. */
+const SHOW: { box: number[]; labels: number[][]; d: number; el: number; az: number }[] = [
+  { box: [-7, 7, 3.4, -3.8, -1.4], labels: [[-6, 4.1, -2.6, 36, 24], [6, 4.1, -2.6, 36, 24]], d: 21, el: 0.47, az: -0.2 },
+  { box: [-7, 7, 3.6, -2.6, -1.8], labels: [[-4.95, 4.35, -2.2, 52, 22], [4.95, 4.35, -2.2, 52, 22]], d: 21.5, el: 0.4, az: 0.18 },
+  { box: [-7, 7, 4, -3.2, -1.1], labels: [[-6, 5, -2.2, 42, 22], [6, 2, -2.2, 42, 22]], d: 22, el: 0.44, az: -0.14 },
+  { box: [-6.1, 6.7, 1.8, -5.4, 1.7], labels: [[-4.1, 2.4, -5.2, 52, 13], [4.7, 1.2, -4.5, 128, 13], [4.7, 1.2, 0.8, 128, 13]], d: 22, el: 0.64, az: 0.1 },
+  { box: [-4.3, 4.3, 2.3, -6, 0.6], labels: [[-1.7, 4.4, -4.7, 165, 55], [1.7, 4.4, -4.7, 165, 55], [-2.9, 0.1, 0.3, 45, 13]], d: 19.5, el: 0.42, az: -0.2 },
+  { box: [-7, 7, 2.2, -3, 1.2], labels: [[-4.7, 2.6, -2.4, 46, 13], [4.7, 2.6, -2.4, 46, 13]], d: 20.5, el: 0.46, az: 0.16 },
+];
+const probe = new THREE.PerspectiveCamera(35, 1, 1, 900);
+/** The closest view of an exhibit that fits all of it, labels included, inside the free space. */
+function frame(i: number, x: number, z: number, r: Room, w: number, h: number) {
+  const { box: [x0, x1, top, z0, z1], labels, d: near, el, az } = SHOW[i], pad = 12, s = Math.min(1, (w < 980 ? 0.7 : 1));
+  const pts = [x0, x1].flatMap((a) => [0, top].flatMap((b) => [z0, z1].map((c) => [a, b, c, pad, pad]))).concat(labels.map(([a, b, c, hw, hh]) => [a, b, c, hw * s + 6, hh * s + 6]));
+  // The mountain labels switch to a short form in smaller windows.
+  if (w < 1200) for (const p of pts) if (p[3] > 80 && i === 3) p[3] = 76 * s + 6;
+  const look = (d: number) => {
+    const pose = orbit(x, 1.7, z - 1.9, d, el, az), b = [1e9, 1e9, -1e9, -1e9];
+    probe.aspect = w / h; probe.updateProjectionMatrix(); probe.position.copy(pose.p); probe.lookAt(pose.t); probe.updateMatrixWorld();
+    for (const [a, y, c, hw, hh] of pts) {
+      const q = v(x + a, y, z + c).project(probe), px = ((q.x + 1) / 2) * w, py = ((1 - q.y) / 2) * h;
+      b[0] = Math.min(b[0], px - hw); b[1] = Math.min(b[1], py - hh); b[2] = Math.max(b[2], px + hw); b[3] = Math.max(b[3], py + hh);
+    }
+    return { pose, b, fits: b[2] - b[0] <= r.r - r.l && b[3] - b[1] <= r.b - r.t };
+  };
+  let d = near;
+  while (d < 62 && !look(d).fits) d += 0.5;
+  const { pose, b } = look(d);
+  return { pose, slide: [(b[0] + b[2] - r.l - r.r) / 2, (b[1] + b[3] - r.t - r.b) / 2] as [number, number] };
+}
+
 const SKY: Pose = { p: v(0, 172, 205), t: v(0, 168, 60) };
 
 export function Rig({ stops }: { stops: [number, number][] }) {
   const { camera, size } = useThree();
   const ctl = useRef<OrbitImpl>(null!);
   const s = useRef({ p: SKY.p.clone(), t: SKY.t.clone(), ox: 0, oy: 0, blur: 0, part: 0, since: 0, at: 0, free: false, flight: null as Flight | null });
-  const mobile = size.width < 900;
+  const [fonts, setFonts] = useState(false);
+  useEffect(() => { let on = true; document.fonts.ready.then(() => on && setFonts(true)); return () => { on = false; }; }, []);
 
-  const poses = useMemo(() => {
-    const avail = (size.width - (mobile ? 0 : 430)) / size.height, wide = clamp(147 / avail, 118, 330);
-    const list: Pose[] = [SKY];
-    const D = [21, 21.5, 22, 22, 19.5, 20.5], EL = [0.47, 0.4, 0.44, 0.64, 0.42, 0.46], AZ = [-0.2, 0.18, -0.14, 0.1, -0.2, 0.16];
-    stops.forEach(([x, z], i) => list.push(orbit(x, 1.7, z - 1.9, clamp((mobile ? 26 : 22.5) / avail, D[i], 58), EL[i] + (mobile ? 0.06 : 0), AZ[i])));
-    list.push(orbit(0, -2, 2, wide, 0.9, 0));
-    return list;
-  }, [size, stops, mobile]);
+  /** Each stop's camera, and how far to slide the picture so its subject sits in the middle of the free space. */
+  const { poses, slide, rooms } = useMemo(() => {
+    const { width: w, height: h } = size, rooms = Array.from({ length: EXPLORE + 1 }, (_, i) => roomAt(i, w, h));
+    const poses: Pose[] = [SKY], slide: [number, number][] = [[0, 0]];
+    stops.forEach(([x, z], i) => { const f = frame(i, x, z, rooms[i + 1], w, h); poses.push(f.pose); slide.push(f.slide); });
+    const r = rooms[EXPLORE], rw = r.r - r.l, rh = r.b - r.t;
+    poses.push(orbit(0, -2, 2, clamp(Math.max((147 * h) / rw, (118 * h) / rh), 118, 330), 0.9, 0));
+    slide.push([w / 2 - (r.l + r.r) / 2, h / 2 - (r.t + r.b) / 2]);
+    return { poses, slide, rooms };
+  }, [size, stops, fonts]);
 
-  /** Slide the view so the subject sits beside the panel, not under it. */
   const offset = (stop: number) => {
-    const replay = useStore.getState().mode === "replays";
-    if (stop === 0) return [0, 0];
-    if (mobile) return [0, size.height * (stop === EXPLORE ? (replay ? 0.31 : 0.25) : 0.2)];
-    return stop === EXPLORE ? [226, replay ? 62 : 0] : [205, 0];
+    const [x, y] = slide[stop];
+    // The replay bar takes the bottom of the board's space.
+    return stop === EXPLORE && useStore.getState().mode === "replays" ? [x, y + (isSide() ? 62 : size.height * 0.06)] : [x, y];
   };
 
   useEffect(() => {
@@ -158,11 +191,13 @@ export function Rig({ stops }: { stops: [number, number][] }) {
         const a = Math.sin(c.since * 0.22) * 0.07 * smooth(0, 4, c.since);
         c.p.sub(c.t).applyAxisAngle(UP, a).add(c.t); c.p.y += Math.sin(c.since * 0.17) * 0.35 * smooth(0, 4, c.since);
       }
+      [c.ox, c.oy] = offset(c.at);
       if (c.at >= 1 && c.at < EXPLORE) play(c.at - 1, still ? 99 : dt);
       cam.position.copy(c.p); cam.lookAt(c.t);
     }
     // Whatever was already playing when the camera left carries on to the end.
     const here = fl ? fl.to : c.at;
+    Object.assign(room, rooms[here]);
     if (here !== EXPLORE) for (let i = 0; i < 6; i++) if (i !== here - 1 && live.clock[i] > 0 && live.shown[i] < 1) play(i, dt);
     if (c.at === EXPLORE || fl?.to === EXPLORE) for (let i = 0; i < 6; i++) live.shown[i] = Math.min(1, live.shown[i] + dt / 1.5);
     cloudUniforms.uPart.value = c.part;

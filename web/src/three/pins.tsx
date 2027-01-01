@@ -1,6 +1,7 @@
 import { useFrame } from "@react-three/fiber";
 import { useEffect, useId, useLayoutEffect, useRef, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import * as THREE from "three";
+import { room } from "@/lib/layout";
 
 /** DOM labels that follow points in the scene. One overlay renders them all, outside the canvas. */
 interface Entry { node: ReactNode; className: string; style?: CSSProperties; el: HTMLDivElement | null }
@@ -8,7 +9,7 @@ const pins = new Map<string, Entry>(), subs = new Set<() => void>();
 let snap: [string, Entry][] = [];
 const changed = () => { snap = [...pins]; subs.forEach((f) => f()); };
 
-export function Pin({ at, className = "tag", style, show, children }: { at: [number, number, number]; className?: string; style?: CSSProperties; show?: () => boolean; children: ReactNode }) {
+export function Pin({ at, className = "tag", style, show, inside, children }: { /** Keep clear of the card and menus. */ inside?: boolean; at: [number, number, number]; className?: string; style?: CSSProperties; show?: () => boolean; children: ReactNode }) {
   const id = useId(), ref = useRef<THREE.Group>(null!);
   useLayoutEffect(() => {
     pins.set(id, { node: children, className, style, el: pins.get(id)?.el ?? null });
@@ -29,6 +30,7 @@ export function Pin({ at, className = "tag", style, show, children }: { at: [num
     const w = el.offsetWidth / 2 + 4, h = el.offsetHeight / 2;
     if (x > 0 && x < size.width) x = Math.min(size.width - w, Math.max(w, x));
     if (y > 0) y = Math.max(62 + h, y);
+    if (inside) { x = Math.max(room.l + w, Math.min(room.r - w, x)); y = Math.max(room.t + h, Math.min(room.b - h, y)); }
     el.style.transform = `translate(${x}px, ${y}px) translate(-50%, -50%)`;
   });
   return <group ref={ref} position={at} />;

@@ -35,10 +35,10 @@ export function PositionPanel({ data }: { data: Data }) {
     <div className="p-5">
       <div className="flex items-center justify-between gap-2">
         <Select items={phaseItems} value={phase} onValueChange={(v) => { setPhase(v as string); const f = data.positions.findIndex((p) => v === "all" || p.phase === v); if (v !== "all") show(f); }}>
-          <SelectTrigger aria-label="Kind of decision" className="min-w-48"><SelectValue /></SelectTrigger>
+          <SelectTrigger aria-label="Kind of decision" className="min-w-0 flex-1 sm:max-w-56"><SelectValue /></SelectTrigger>
           <SelectContent>{phaseItems.map((x) => <SelectItem key={x.value} value={x.value}>{x.label}</SelectItem>)}</SelectContent>
         </Select>
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           <Button size="icon" variant="outline" aria-label="Previous position" onClick={() => step(-1)}><ChevronLeft /></Button>
           <span className="min-w-14 text-center text-sm tabular-nums">{at + 1} of {list.length}</span>
           <Button size="icon" variant="outline" aria-label="Next position" onClick={() => step(1)}><ChevronRight /></Button>
@@ -51,7 +51,7 @@ export function PositionPanel({ data }: { data: Data }) {
         {pos.state.players.map((p) => (
           <div key={p.color} className="flex items-center gap-2 text-sm"><Dot seat={p.color} /><span className="w-14 font-medium">{cap(p.color)}</span>
             {p.hand ? <Hand hand={p.hand} /> : <span className="text-muted-foreground">{p.hand_total} {p.hand_total === 1 ? "card" : "cards"}{p.dev_cards ? `, ${p.dev_cards} development` : ""}{p.knights ? `, ${p.knights} knights` : ""}</span>}
-            <span className="ml-auto tabular-nums">{p.actual_vp ?? p.vp} VP</span></div>
+            <span className="whitespace-nowrap ml-auto tabular-nums">{p.actual_vp ?? p.vp} VP</span></div>
         ))}
       </div>
 

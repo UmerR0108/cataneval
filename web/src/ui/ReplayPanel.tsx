@@ -54,11 +54,11 @@ export function ReplayBar({ data }: { data: Data }) {
   }, []);
   const nextOffer = g.trades.find((t) => t.step > stepIdx), more = detail(ev), rate = speed === 1150 ? "1" : speed > 1150 ? "0.6" : speed === 640 ? "1.8" : "3.4";
   return (
-    <div className="pointer-events-auto w-full max-w-3xl self-center rounded-lg bg-white p-3 shadow-lg sm:p-4">
+    <div className="pointer-events-auto @container w-full max-w-3xl self-center rounded-lg bg-white p-3 shadow-lg sm:p-4">
       <div className="flex min-h-12 items-start gap-3">
         <div className="min-w-0 flex-1" aria-live={playing ? "off" : "polite"}>
           <p className="text-[13px] text-muted-foreground">{step.setup ? "Setup" : `Turn ${step.turn}`}, {nameOf(g, step.active_color)} to play</p>
-          <p className="flex flex-wrap items-center gap-x-2 text-[15px] font-semibold"><Dot seat={ev.color} />{tidy(ev.label)}{more && <span className="font-normal text-muted-foreground max-sm:hidden">{more}</span>}</p>
+          <p className="flex flex-wrap items-center gap-x-2 text-[15px] font-semibold"><Dot seat={ev.color} />{tidy(ev.label)}{more && <span className="font-normal text-muted-foreground @max-lg:hidden">{more}</span>}</p>
         </div>
         {step.dice_roll && <div className="flex items-center gap-1.5" role="img" aria-label={`Rolled ${step.dice_roll[2]}`}><Die n={step.dice_roll[0]} red /><Die n={step.dice_roll[1]} /></div>}
       </div>
@@ -68,9 +68,9 @@ export function ReplayBar({ data }: { data: Data }) {
         <Button size="icon" variant="ghost" aria-label="Previous step" onClick={() => go(stepIdx - 1, -1)}><ChevronLeft /></Button>
         <Button className="w-22" onClick={() => { if (!playing && stepIdx === last) go(0); set({ playing: !playing }); }}>{playing ? <><Pause /> Pause</> : <><Play /> Play</>}</Button>
         <Button size="icon" variant="ghost" aria-label="Next step" onClick={() => go(stepIdx + 1, 1)}><ChevronRight /></Button>
-        <Button variant="outline" className="max-sm:hidden" disabled={!nextOffer} onClick={() => nextOffer && go(nextOffer.step, 1)}>Next trade offer</Button>
+        <Button variant="outline" className="@max-[480px]:hidden" disabled={!nextOffer} onClick={() => nextOffer && go(nextOffer.step, 1)}>Next trade offer</Button>
         <Button variant="ghost" aria-label={`Playback speed ${rate} times. Change speed`} onClick={() => set({ speed: speed > 1150 ? 1150 : speed === 1150 ? 640 : speed === 640 ? 340 : 1900 })}>{rate}x</Button>
-        <span className="ml-auto text-[13px] text-muted-foreground tabular-nums">{stepIdx} of {last}</span>
+        <span className="ml-auto whitespace-nowrap text-[13px] text-muted-foreground tabular-nums">{stepIdx} of {last}</span>
       </div>
     </div>
   );

@@ -43,7 +43,7 @@ function Label({ at, stop, from = 0, children, className = "" }: { at: [number, 
     const s = useStore.getState(), g = smooth(from, from + 0.05, progress(stop)) * (s.stop === stop + 1 && live.clock[stop] > 0 ? 1 : 0);
     if (g !== on.current) ref.current.style.opacity = String((on.current = g));
   });
-  return <Pin at={at} className="" show={() => useStore.getState().stop === stop + 1}><div ref={ref} className={`tag ${className}`} style={{ opacity: 0 }}>{children}</div></Pin>;
+  return <Pin inside at={at} className="" show={() => useStore.getState().stop === stop + 1}><div ref={ref} className={`tag ${className}`} style={{ opacity: 0 }}>{children}</div></Pin>;
 }
 
 /** 300 logs, one per exam position, stacked by the kind of decision. */
@@ -146,7 +146,7 @@ function Tracks({ data }: { data: Data }) {
       <mesh geometry={track} material={decoMat} castShadow receiveShadow />
       <Build items={items} geo={whiteRock} stop={3} overlap={0.1} />
       <Label stop={3} from={0} at={[X(0), 2.4, -5.2]}>No difference</Label>
-      {rows.map((c, i) => <Label key={c.z} stop={3} from={0.2 + i * 0.22} at={[4.7, 1.2, c.z]} className={c.significant ? "tag-yes" : ""}>{agent(c.a).short} vs {agent(c.b).short}: <b>{c.significant ? "real gap" : "too close to call"}</b></Label>)}
+      {rows.map((c, i) => <Label key={c.z} stop={3} from={0.2 + i * 0.22} at={[4.7, 1.2, c.z]} className={c.significant ? "tag-yes" : ""}><span className="max-[1199px]:hidden">{agent(c.a).short} vs {agent(c.b).short}: <b>{c.significant ? "real gap" : "too close to call"}</b></span><span className="min-[1200px]:hidden">{agent(c.a).short} <b>{c.significant ? ">" : "≈"}</b> {agent(c.b).short}</span></Label>)}
     </group>
   );
 }
@@ -202,7 +202,7 @@ function Speech({ lines }: { lines: { who: string; msg: string }[] }) {
   });
   return lines.map((l, i) => {
     const [, x, z] = FLOCK.find(([c]) => c === l.who)!;
-    return <Pin key={i} at={[x * 0.75, innerWidth < 900 ? 7.6 : 4.4, z]} className="" show={() => useStore.getState().stop === 5}><div ref={(e) => { refs.current[i] = e; }} className="bubble bubble-lg" style={{ opacity: 0, borderColor: SEAT_HEX[l.who as keyof typeof SEAT_HEX] }}>{l.msg}</div></Pin>;
+    return <Pin inside key={i} at={[x * 0.75, 4.4, z]} className="" show={() => useStore.getState().stop === 5}><div ref={(e) => { refs.current[i] = e; }} className="bubble bubble-lg" style={{ opacity: 0, borderColor: SEAT_HEX[l.who as keyof typeof SEAT_HEX] }}>{l.msg}</div></Pin>;
   });
 }
 
